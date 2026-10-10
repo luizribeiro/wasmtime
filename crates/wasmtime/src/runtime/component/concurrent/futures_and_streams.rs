@@ -1185,9 +1185,9 @@ impl Source<'_, Val> {
     /// Accept zero or more dynamically typed items from the writer.
     ///
     /// This is the counterpart of [`Source::read`] for consumers passed to
-    /// [`StreamAny::pipe`]. Items written by a guest are lifted one at a time,
-    /// each as a [`Val`] of the stream's payload type, so this costs more per
-    /// item than reading statically typed items.
+    /// [`StreamAny::pipe`] or [`FutureAny::pipe`]. Items written by a guest
+    /// are lifted one at a time, each as a [`Val`] of the payload type, so
+    /// this costs more per item than reading statically typed items.
     ///
     /// # Errors
     ///
@@ -1576,7 +1576,11 @@ impl<D: 'static, T: 'static, C: FutureConsumer<D, Item = T>> StreamConsumer<D>
 
 /// Creates a future whose value is written by `producer` and lowered into
 /// guests by `L`.
-pub(super) fn new_host_future<S, P, L>(mut store: S, producer: P, typecheck: HostPayloadType) -> Result<HostResourceIndex>
+pub(super) fn new_host_future<S, P, L>(
+    mut store: S,
+    producer: P,
+    typecheck: HostPayloadType,
+) -> Result<HostResourceIndex>
 where
     S: AsContextMut,
     P: FutureProducer<S::Data, Item: Send + Sync>,
@@ -1586,9 +1590,11 @@ where
         store.as_context().0.concurrency_support(),
         "concurrency support is not enabled"
     );
-    store
-        .as_context_mut()
-        .new_transmit::<_, L>(TransmitKind::Future, FutureAsStreamProducer(producer), typecheck)
+    store.as_context_mut().new_transmit::<_, L>(
+        TransmitKind::Future,
+        FutureAsStreamProducer(producer),
+        typecheck,
+    )
 }
 
 /// Sets `consumer` as the consumer of the future read by `idx`.
@@ -1619,7 +1625,11 @@ impl<T> FutureReader<T> {
         T: func::Lower + func::Lift + Send + Sync + 'static,
     {
         Ok(Self {
-            idx: new_host_future::<_, _, TypedItems>(store, producer, HostPayloadType::Typed(types::typecheck_payload::<T>))?,
+            idx: new_host_future::<_, _, TypedItems>(
+                store,
+                producer,
+                HostPayloadType::Typed(types::typecheck_payload::<T>),
+            )?,
             producer_type_match_checked: true,
             _phantom: PhantomData,
         })
@@ -2512,6 +2522,7 @@ struct TransmitState {
 pub(super) enum HostPayloadType {
     Typed(fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>),
     Stream(types::StreamType),
+    Future(types::FutureType),
 }
 
 impl HostPayloadType {
@@ -2522,6 +2533,13 @@ impl HostPayloadType {
                 ensure!(
                     ty.equivalent_payload_guest(dst, payload),
                     "stream payload types differ"
+                );
+                Ok(())
+            }
+            Self::Future(ty) => {
+                ensure!(
+                    ty.equivalent_payload_guest(dst, payload),
+                    "future payload types differ"
                 );
                 Ok(())
             }
