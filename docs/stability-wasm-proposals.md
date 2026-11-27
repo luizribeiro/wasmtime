@@ -76,7 +76,8 @@ The emoji legend is:
     tracked at [#9463](https://github.com/bytecodealliance/wasmtime/issues/9463).
 [^11]: The stack-switching proposal is a work-in-progress being tracked
     at [#9465](https://github.com/bytecodealliance/wasmtime/issues/9465).
-    Currently the implementation is only for x86\_64 Linux.
+    Currently the implementation is for x86\_64 Linux and AArch64 Unix
+    (Linux and macOS).
 [^13]: Disabled by default (`Config::wasm_compact_imports`) pending fuzzing;
     tracked at [#14108](https://github.com/bytecodealliance/wasmtime/issues/14108).
 
