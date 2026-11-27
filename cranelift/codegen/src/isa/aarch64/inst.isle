@@ -1107,6 +1107,17 @@
                        (end Reg)
                        (step Imm12))
 
+       ;; A stack switch: exchange `sp`, `x29` (frame pointer) and `x30`
+       ;; (link register) between the two control contexts, and branch to
+       ;; the target instruction pointer. The single payload value is
+       ;; handed over between `in_payload0` and `out_payload0`, both of
+       ;; which are pinned to the fixed payload register (see
+       ;; `stack_switch::payload_register`).
+       (StackSwitchBasic (store_context_ptr Reg)
+                         (load_context_ptr Reg)
+                         (in_payload0 Reg)
+                         (out_payload0 WritableReg))
+
        ;; A stack-limit check that, if `sp` is below `limit`, jumps to the
        ;; `colocated` function `handler`; otherwise falls through. See
        ;; `ABIMachineSpec::gen_stack_lower_bound_jump`. This is only ever
@@ -4810,6 +4821,17 @@
             (_ Unit (emit (MInst.ULoad64 lr addr (mem_flags_trusted_data))))
             (_ Unit (emit (MInst.Xpaclri))))
            (mov_from_preg (preg_link))))
+
+;;;; Helpers for emitting stack switches ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl aarch64_stack_switch_basic (Reg Reg Reg) Reg)
+(rule (aarch64_stack_switch_basic store_context_ptr load_context_ptr in_payload0)
+      (let ((out_payload0 WritableReg (temp_writable_reg $I64))
+            (_ Unit (emit (MInst.StackSwitchBasic store_context_ptr
+                                                  load_context_ptr
+                                                  in_payload0
+                                                  out_payload0))))
+        out_payload0))
 
 ;; Helper for getting the maximum shift amount for a type.
 (attr max_shift (veri chain))

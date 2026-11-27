@@ -4195,6 +4195,178 @@ impl MachInstEmit for Inst {
                 }
                 .emit(sink, emit_info, state);
             }
+
+            &Inst::StackSwitchBasic {
+                store_context_ptr,
+                load_context_ptr,
+                ..
+            } => {
+                // Note that we do not emit anything for preserving and
+                // restoring ordinary registers here: That's taken care of
+                // by regalloc for us, since we marked this instruction as
+                // clobbering all registers.
+                //
+                // Also note that we do nothing about passing the single
+                // payload value: We've informed regalloc that it is sent
+                // and received via the fixed register given by
+                // [stack_switch::payload_register].
+                //
+                // `sp`, `x29` (frame pointer) and `x30` (link register)
+                // are not allocatable registers and thus not part of the
+                // clobber set either, so we exchange them manually against
+                // the two control contexts. We use the two platform
+                // scratch registers x16/x17 (the spilltmp and tmp2
+                // registers), which regalloc never assigns, so they cannot
+                // clash with any of the operand registers.
+                //
+                // Since `store_context_ptr` and `load_context_ptr` are
+                // allowed to be equal, we load each new value before
+                // storing the old one into the same slot.
+                //
+                // Note that `sp` cannot be used directly as the source of
+                // a load/store instruction (register field 31 encodes the
+                // zero register in those forms), so we move it into a
+                // scratch register first. And note that we do not touch
+                // the link register: like on x64, the target IP only serves
+                // as the branch target; the true return address is restored
+                // from the frame record by the function epilogue before
+                // returning (and `get_return_address` loads it from there
+                // as well), which is guaranteed by `preserve_frame_pointers`
+                // that this instruction requires.
+                let tmp1 = writable_spilltmp_reg();
+                let tmp2 = writable_tmp2_reg();
+
+                let layout = stack_switch::control_context_layout();
+                let sp_off =
+                    UImm12Scaled::maybe_from_i64(layout.stack_pointer_offset as i64, I64).unwrap();
+                let fp_off =
+                    UImm12Scaled::maybe_from_i64(layout.frame_pointer_offset as i64, I64).unwrap();
+                let ip_off = UImm12Scaled::maybe_from_i64(layout.ip_offset as i64, I64).unwrap();
+
+                // Location to which someone switching back to this stack
+                // will jump to: Right behind the `StackSwitchBasic`
+                // instruction.
+                let resume = sink.get_label();
+
+                // SP: load new, move old into a scratch register, store
+                // it, move the new value into `sp`.
+                Inst::ULoad64 {
+                    rd: tmp1,
+                    mem: AMode::UnsignedOffset {
+                        rn: load_context_ptr,
+                        uimm12: sp_off,
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                Inst::AluRRImm12 {
+                    alu_op: ALUOp::Add,
+                    size: OperandSize::Size64,
+                    rd: tmp2,
+                    rn: stack_reg(),
+                    imm12: Imm12 {
+                        bits: 0,
+                        shift12: false,
+                    },
+                }
+                .emit(sink, emit_info, state);
+                Inst::Store64 {
+                    rd: tmp2.to_reg(),
+                    mem: AMode::UnsignedOffset {
+                        rn: store_context_ptr,
+                        uimm12: sp_off,
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                Inst::AluRRImm12 {
+                    alu_op: ALUOp::Add,
+                    size: OperandSize::Size64,
+                    rd: writable_stack_reg(),
+                    rn: tmp1.to_reg(),
+                    imm12: Imm12 {
+                        bits: 0,
+                        shift12: false,
+                    },
+                }
+                .emit(sink, emit_info, state);
+
+                // FP (x29): load new, store old, move.
+                Inst::ULoad64 {
+                    rd: tmp2,
+                    mem: AMode::UnsignedOffset {
+                        rn: load_context_ptr,
+                        uimm12: fp_off,
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                Inst::Store64 {
+                    rd: fp_reg(),
+                    mem: AMode::UnsignedOffset {
+                        rn: store_context_ptr,
+                        uimm12: fp_off,
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                Inst::AluRRImm12 {
+                    alu_op: ALUOp::Add,
+                    size: OperandSize::Size64,
+                    rd: writable_fp_reg(),
+                    rn: tmp2.to_reg(),
+                    imm12: Imm12 {
+                        bits: 0,
+                        shift12: false,
+                    },
+                }
+                .emit(sink, emit_info, state);
+
+                // IP: load the target instruction pointer, materialize the
+                // resume PC with an ADR (the +/- 2 MiB range is sufficient
+                // for a label right after this instruction), store it as
+                // the instruction pointer of this stack, and jump to the
+                // target instruction pointer.
+                Inst::ULoad64 {
+                    rd: tmp1,
+                    mem: AMode::UnsignedOffset {
+                        rn: load_context_ptr,
+                        uimm12: ip_off,
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                let adr = Inst::Adr { rd: tmp2, off: 0 };
+                let offset = sink.cur_offset();
+                adr.emit(sink, emit_info, state);
+                sink.use_label_at_offset(offset, resume, LabelUse::Adr21);
+                Inst::Store64 {
+                    rd: tmp2.to_reg(),
+                    mem: AMode::UnsignedOffset {
+                        rn: store_context_ptr,
+                        uimm12: ip_off,
+                    },
+                    flags: MemFlagsData::trusted(),
+                }
+                .emit(sink, emit_info, state);
+                Inst::IndirectBr {
+                    rn: tmp1.to_reg(),
+                    targets: vec![],
+                }
+                .emit(sink, emit_info, state);
+
+                // Bind the resume label right after the switch, so that a
+                // stack switched back to resumes with the next instruction.
+                sink.bind_label(resume, &mut state.ctrl_plane);
+
+                // A safepoint's stack map (if this switch is one) is
+                // associated with the resume point, not the switch itself:
+                // the registers it covers are live across the resume.
+                if let Some(s) = state.stack_maps.take(sink) {
+                    let offset = sink.cur_offset();
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
+                }
+            }
         }
 
         let end_off = sink.cur_offset();

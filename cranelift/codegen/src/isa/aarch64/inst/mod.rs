@@ -1098,6 +1098,31 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
             // dataflow happens without a move.
             collector.reg_fixed_def(next_load_ptr, regs::xreg(10));
         }
+        Inst::StackSwitchBasic {
+            store_context_ptr,
+            load_context_ptr,
+            in_payload0,
+            out_payload0,
+        } => {
+            collector.reg_use(load_context_ptr);
+            collector.reg_use(store_context_ptr);
+            // The payload is sent and received via a fixed register that is
+            // not allocatable by regalloc.
+            collector.reg_fixed_use(in_payload0, stack_switch::payload_register());
+            collector.reg_fixed_def(out_payload0, stack_switch::payload_register());
+            // Clobber all registers except the payload register. Note that
+            // `sp`, `x29` and `x30` are not part of the set because they are
+            // not allocatable registers; the emission exchanges them
+            // manually.
+            let mut clobbers = AArch64MachineDeps::get_regs_clobbered_by_call(CallConv::Tail, true);
+            clobbers.remove(
+                stack_switch::payload_register()
+                    .to_real_reg()
+                    .unwrap()
+                    .preg(),
+            );
+            collector.reg_clobbers(clobbers);
+        }
     }
 }
 
@@ -1208,6 +1233,7 @@ impl MachInst for Inst {
 
     fn is_mem_access(&self) -> bool {
         match self {
+            &Inst::StackSwitchBasic { .. } => true,
             &Inst::ULoad8 { .. }
             | &Inst::SLoad8 { .. }
             | &Inst::ULoad16 { .. }
@@ -1266,7 +1292,10 @@ impl MachInst for Inst {
 
     fn is_safepoint(&self) -> bool {
         match self {
-            Inst::Call { .. } | Inst::CallInd { .. } | Inst::InterruptPoll { .. } => true,
+            Inst::Call { .. }
+            | Inst::CallInd { .. }
+            | Inst::StackSwitchBasic { .. }
+            | Inst::InterruptPoll { .. } => true,
             _ => false,
         }
     }
@@ -3212,6 +3241,20 @@ impl Inst {
                 let next_load_ptr = pretty_print_reg(next_load_ptr.to_reg());
                 format!(
                     "{next_load_ptr} = interrupt_poll load_ptr={load_ptr}, context={context}, scratch={dst} #trap={trap_code}"
+                )
+            }
+            &Inst::StackSwitchBasic {
+                store_context_ptr,
+                load_context_ptr,
+                in_payload0,
+                out_payload0,
+            } => {
+                let store_context_ptr = pretty_print_reg(store_context_ptr);
+                let load_context_ptr = pretty_print_reg(load_context_ptr);
+                let in_payload0 = pretty_print_reg(in_payload0);
+                let out_payload0 = pretty_print_reg(out_payload0.to_reg());
+                format!(
+                    "{out_payload0} = stack_switch_basic {store_context_ptr}, {load_context_ptr}, {in_payload0}"
                 )
             }
         }
