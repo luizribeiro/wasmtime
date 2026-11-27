@@ -16,6 +16,12 @@ use wasmtime_environ::{
 fn control_context_size(triple: &target_lexicon::Triple) -> WasmResult<u8> {
     match (triple.architecture, triple.operating_system) {
         (target_lexicon::Architecture::X86_64, target_lexicon::OperatingSystem::Linux) => Ok(24),
+        (
+            target_lexicon::Architecture::Aarch64(_),
+            target_lexicon::OperatingSystem::Linux
+            | target_lexicon::OperatingSystem::Darwin(_)
+            | target_lexicon::OperatingSystem::MacOSX(_),
+        ) => Ok(24),
         _ => Err(wasm_unsupported!(
             "stack switching not supported on {triple}"
         )),

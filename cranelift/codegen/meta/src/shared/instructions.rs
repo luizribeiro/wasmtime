@@ -1064,8 +1064,8 @@ pub(crate) fn define(
         alignment, and does not perform any checks on these pointers or the data
         stored there.
 
-        The instruction is experimental and only supported on x64 Linux at the
-        moment.
+        The instruction is experimental and only supported on x64 Linux and
+        AArch64 Linux and macOS at the moment.
 
         When switching from a stack A to a stack B, one of the following cases
         must apply:
