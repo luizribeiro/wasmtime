@@ -67,7 +67,7 @@ use std::sync::Mutex;
 
 use crate::prelude::*;
 use crate::runtime::vm::{
-    VMContext, VMFuncRef, VMHostArray, VMPayloads, ValRaw, VmPtr, host_page_size,
+    host_page_size, VMContext, VMFuncRef, VMHostArray, VMPayloads, ValRaw, VmPtr,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -233,6 +233,10 @@ impl VMContinuationStack {
         self.len == 0
     }
 
+    /// Uses an existing allocation as the stack. The top of the stack is
+    /// `base.add(len)`; it must be aligned to the platform's stack alignment
+    /// (16 bytes on both x86_64 and AArch64) and must leave at least the
+    /// control context plus the caller's headroom within `[base, top)`.
     pub unsafe fn from_raw_parts(
         base: *mut u8,
         _guard_size: usize,

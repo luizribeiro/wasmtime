@@ -22,11 +22,15 @@ use crate::{isa::aarch64::inst::regs, machinst::Reg};
 /// pointer next to the corresponding IP.
 ///
 /// The fields correspond to the aarch64 registers `sp`, `x29` (frame
-/// pointer) and `x30` (link register, holding the return address). None of
-/// the three is an allocatable register, so the instruction's emission
-/// exchanges them manually; the instruction therefore requires
-/// `preserve_frame_pointers` so that the FP chain (and with it the link
-/// register, saved right next to it in every frame) is maintained.
+/// pointer) and `x30` (link register, holding the return address). The
+/// emission exchanges `sp` and `x29` against the two control contexts;
+/// `x30` is not touched, like on x64: the target IP only serves as the
+/// branch target, and the true return address is restored by the function
+/// epilogue from the frame record. Compile with `preserve_frame_pointers`
+/// so that the FP chain is maintained across the switch, which keeps the
+/// link register saved right next to it in every frame and makes the
+/// switched stacks walkable by frame pointer; without it the switch still
+/// works, `x29` merely round-tripping as a callee-saved value.
 ///
 /// We never actually interact with values of that type in Cranelift, but are
 /// only interested in its layout for the purposes of generating code.
