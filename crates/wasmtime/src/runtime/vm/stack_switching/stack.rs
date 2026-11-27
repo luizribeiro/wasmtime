@@ -56,7 +56,11 @@ pub(crate) fn continuation_runtime_headroom(
 }
 
 cfg_select! {
-    all(feature = "stack-switching", unix, target_arch = "x86_64") => {
+    all(
+        feature = "stack-switching",
+        unix,
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+    ) => {
         mod unix;
         use unix as imp;
     }
@@ -176,4 +180,20 @@ impl VMContinuationStack {
             runtime_headroom,
         )
     }
+}
+
+#[cfg(all(feature = "stack-switching", unix, target_arch = "aarch64"))]
+#[test]
+fn unix_continuation_stack_selected_on_aarch64() {
+    // Regression test for the aarch64 port: `cfg_select` above must pick the
+    // mmap-based unix implementation here. The dummy implementation instead
+    // fails every constructor with "not implemented on this platform".
+    let stack = VMContinuationStack::new(0)
+        .expect("the unix continuation stack implementation must be selected on aarch64");
+    assert!(!stack.is_unallocated());
+    assert!(stack.top().is_some());
+    let range = stack
+        .range()
+        .expect("the unix implementation reports its range");
+    assert!(range.end > range.start);
 }
