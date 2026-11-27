@@ -99,8 +99,8 @@ mod test_utils {
 
 mod wasi {
     use wasmtime::{Config, Engine, Linker, Module, Result, Store};
-    use wasmtime_wasi::WasiCtxBuilder;
     use wasmtime_wasi::p1::{self, WasiP1Ctx};
+    use wasmtime_wasi::WasiCtxBuilder;
 
     fn run_wasi_test(wat: &'static str) -> Result<i32> {
         // Construct the wasm engine with async support disabled.
@@ -1294,12 +1294,25 @@ fn cont_new_rejects_signature_without_runtime_headroom() -> Result<()> {
     config.wasm_function_references(true);
     config.wasm_exceptions(true);
 
-    // A 32-KiB production stack has ample room for ordinary continuations and
-    // can even initialize the 511-parameter signature from #13020. A still
-    // larger signature must be rejected when its persistent control data,
-    // compiled array-to-Wasm trampoline frame, and outgoing arguments cannot
-    // all fit.
-    config.async_stack_size(32 << 10);
+    // The requirement of a continuation for an n-parameter signature is
+    // 48n + page + 64 bytes: one 16-byte value slot per parameter in the
+    // trampoline's values area and in the outgoing arguments, one host page
+    // for the entry stub, plus the fixed control header (16-byte `ValRaw`
+    // slots are statically asserted in `runtime/vm/vmcontext.rs`). Size the
+    // stack between the two invariants below, rounded up to a host page
+    // (the way `VMContinuationStack::new` rounds it): 511 parameters (from
+    // #13020) must fit, 800 must not. On 4-KiB-page hosts this is 36 KiB,
+    // on 16-KiB-page hosts (Apple Silicon) 48 KiB; no stack size can
+    // separate the two on hosts with even larger pages, which no CI lane
+    // has.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+    if page > 16384 {
+        eprintln!("skipping: host page size {page} cannot separate the two signature sizes");
+        return Ok(());
+    }
+    let total = |n: usize| 48 * n + page + 64;
+    let size = (total(511) + total(800)) / 2;
+    config.async_stack_size((size + page - 1) / page * page);
     config.max_wasm_stack(4 << 10);
 
     let engine = Engine::new(&config)?;
