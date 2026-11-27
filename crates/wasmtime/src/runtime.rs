@@ -70,6 +70,9 @@ pub(crate) mod v128;
 pub(crate) mod values;
 pub(crate) mod vm;
 
+#[cfg(feature = "stack-switching")]
+pub mod stack_switching_raw;
+
 #[cfg(feature = "component-model")]
 pub mod component;
 
