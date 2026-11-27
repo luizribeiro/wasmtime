@@ -19,9 +19,15 @@ use crate::runtime::vm::{VMContext, VMFuncRef};
 /// On x86_64, the array-to-Wasm trampoline needs at most one
 /// `ValRaw`-sized spill slot per live parameter or result and one
 /// dynamically allocated outgoing slot per parameter for a core Wasm
-/// entry continuation function. We retain one host page for the
-/// continuation entry stub, Rust's `fiber_start` frame, and call
-/// setup.
+/// entry continuation function. On AArch64, the AAPCS passes the first
+/// 8 integer arguments in registers, so only the parameters beyond the
+/// first 8 (at most `parameter_count - 8`, i.e., none for small
+/// signatures) are actually passed on the stack; charging one outgoing
+/// slot per parameter as on x86_64 (which has 6 integer argument
+/// registers) keeps the resulting headroom at least as large as the
+/// x86_64 one and more than what is required, so the same formula is
+/// used for both. We retain one host page for the continuation entry
+/// stub, Rust's `fiber_start` frame, and call setup.
 ///
 /// NOTE(dhil): It may be more robust to add stack frame metadata
 /// directly to compiled artifacts, however, since stack-switching has
