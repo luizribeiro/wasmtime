@@ -29,7 +29,7 @@ use crate::runtime::vm::{
     continuation_runtime_headroom, VMContinuationStack, VMPayloads, VMStackChain, VMStoreContext,
 };
 use crate::store::StoreOpaque;
-use crate::{AsContextMut, Func, Instance};
+use crate::{AsContextMut, Func};
 use core::mem::size_of;
 use core::ptr;
 
@@ -117,21 +117,21 @@ fn restore_to(vm_store_context: &VMStoreContext, ctx: &StackSwitchContext) {
 /// the captured value just before switching to (or resuming) that same
 /// stack, so that the wasm running on the incoming stack sees its own
 /// bookkeeping.
-pub fn capture(mut store: impl AsContextMut, instance: &Instance) -> StackSwitchContext {
+pub fn capture(mut store: impl AsContextMut, func: &Func) -> StackSwitchContext {
     let mut store = store.as_context_mut();
     let store: &mut StoreOpaque = &mut store.0;
-    let (vm_instance, _registry) = instance.id.get_mut_and_module_registry(store);
-    let _vmctx = vm_instance.vmctx();
+    let func_ref = func.vm_func_ref(store);
+    let _vmctx = unsafe { func_ref.as_ref().vmctx };
     capture_from(store.vm_store_context())
 }
 
 /// Restores a state previously obtained from [`capture`] into the store
 /// context of the store backing `instance`.
-pub fn restore(mut store: impl AsContextMut, instance: &Instance, ctx: &StackSwitchContext) {
+pub fn restore(mut store: impl AsContextMut, func: &Func, ctx: &StackSwitchContext) {
     let mut store = store.as_context_mut();
     let store: &mut StoreOpaque = &mut store.0;
-    let (vm_instance, _registry) = instance.id.get_mut_and_module_registry(store);
-    let _vmctx = vm_instance.vmctx();
+    let func_ref = func.vm_func_ref(store);
+    let _vmctx = unsafe { func_ref.as_ref().vmctx };
     restore_to(store.vm_store_context(), ctx)
 }
 
@@ -147,10 +147,12 @@ pub fn restore(mut store: impl AsContextMut, instance: &Instance, ctx: &StackSwi
 pub struct RawStack {
     stack: VMContinuationStack,
     /// The args buffer the launch record points at; must outlive every
-    /// first entry of the stack.
+    /// first entry of the stack (kept alive, never read).
+    #[allow(dead_code)]
     args: Box<VMPayloads>,
     /// The wasm function running on this stack; kept alive so its
     /// `VMFuncRef` (and with it the launch record's target) stays valid.
+    #[allow(dead_code)]
     func: Func,
 }
 
@@ -183,7 +185,7 @@ pub fn new_raw_stack(
         .map_err(|e| format_err!("too many arguments for a raw stack: {e}"))?;
     let headroom = continuation_runtime_headroom(parameter_count, 0)?;
 
-    let mut stack = VMContinuationStack::new(size)?;
+    let stack = VMContinuationStack::new(size)?;
     let mut args_box = Box::new(VMPayloads::empty());
 
     stack.initialize(
@@ -222,6 +224,19 @@ impl RawStack {
     /// The top of stack of this fiber.
     pub fn top(&self) -> usize {
         self.stack.top().expect("a raw stack is always allocated") as usize
+    }
+
+    /// The `stack_limit` to install in the store context when running on
+    /// this fiber: the first usable byte of it (above its guard page).
+    /// Wasm stack checks compare against this value.
+    pub fn stack_limit(&self) -> usize {
+        let base = self
+            .stack
+            .range()
+            .expect("a raw stack is always allocated")
+            .start;
+        // The mmap allocation has a guard page at its bottom.
+        base + crate::runtime::vm::host_page_size()
     }
 
     /// The 24-byte control context at the top of this stack
