@@ -47,10 +47,9 @@ pub fn wasmtime_continuation_start_address() -> *const () {
 // X29 is callee-saved, so it keeps pointing at the control context across
 // the call to `fiber_start` below.
 //
-// (No pointer authentication is needed here: `fiber_start` is compiled Rust
-// code whose own prologue/epilogue implements the platform's PAC-return
-// handshake, and the final `br` to the parent's PC is a raw branch, exactly
-// like the `jmp rsi` of the x86_64 stub.)
+// (Pointer authentication: on cores without the PAC extension, `paciasp`
+// and `bti` are HINT encodings, i.e. no-ops; on ARMv9 they do the job for
+// +pauth/+bti builds without changing anything for the common case.)
 
 // ASan and non-ASan builds have nearly identical assembly stubs on x86_64.
 // On AArch64 only the non-ASan stub is implemented for now; an ASan variant
@@ -67,6 +66,9 @@ macro_rules! define_wasmtime_continuation_start {
         // TODO(frank-emrich): Restore DWARF information for this function. In
         // the meantime, debugging is possible using frame pointer walking.
 
+        // BTI landing pad for the `br` from the stack_switch lowering (a
+        // HINT, i.e. a no-op, on cores without the BTI extension).
+        bti c
 
         //
         // Note that the next 3 instructions amount to popping the launch
@@ -91,6 +93,9 @@ macro_rules! define_wasmtime_continuation_start {
         // in the control context!
         //
         // SP is 16-byte aligned here, as the AAPCS requires at a call site.
+        // Sign SP before calling the (unauthenticated) Rust function; on
+        // cores without PAC this is a HINT, i.e. a no-op.
+        paciasp
         bl  {fiber_start}
         ",
                     $after_start,
