@@ -3,11 +3,11 @@
 //!
 //! ```text
 //! 0xB000 +-----------------------+   <- top of stack (TOS)
-//!        | saved RIP             |
+//!        | saved PC              |
 //! 0xAff8 +-----------------------+
-//!        | saved RBP             |
+//!        | saved FP              |
 //! 0xAff0 +-----------------------+
-//!        | saved RSP             |
+//!        | saved SP              |
 //! 0xAfe8 +-----------------------+   <- beginning of "control context",
 //!        | args_capacity         |
 //! 0xAfe0 +-----------------------+
@@ -30,16 +30,16 @@
 //!
 //! 1.
 //! If the continuation is currently active (i.e., running directly, or ancestor
-//! of the running continuation), it stores the PC, RSP, and RBP of the *parent*
+//! of the running continuation), it stores the PC, SP, and FP of the *parent*
 //! of the running continuation.
 //!
 //! 2.
-//! If the picture shows a suspended computation, the fields store the PC, RSP,
-//! and RBP at the time of the suspension.
+//! If the picture shows a suspended computation, the fields store the PC, SP,
+//! and FP at the time of the suspension.
 //!
 //! Note that this design ensures that external tools can construct backtraces
 //! in the presence of stack switching by using frame pointers only: The
-//! wasmtime_continuation_start trampoline uses the address of the RBP field in the
+//! wasmtime_continuation_start trampoline uses the address of the FP field in the
 //! control context (0xAff0 above) as its frame pointer. This means that when
 //! passing the wasmtime_continuation_start frame while doing frame pointer walking,
 //! the parent of that frame is the last frame in the parent of this
@@ -334,8 +334,8 @@ impl VMContinuationStack {
     ///       TOS       | Contents
     ///  ---------------|-------------------------------------------------------
     ///       -0x08     | address of wasmtime_continuation_start function (future PC)
-    ///       -0x10     | TOS - 0x10 (future RBP)
-    ///       -0x18     | TOS - 0x40 - s (future RSP)
+    ///       -0x10     | TOS - 0x10 (future FP)
+    ///       -0x18     | TOS - 0x40 - s (future SP)
     ///       -0x20     | args_capacity
     ///
     ///
@@ -349,9 +349,9 @@ impl VMContinuationStack {
     ///       -0x38 - s | args (of type *mut VMHostArray)
     ///       -0x40 - s | return_value_count
     ///
-    /// The saved RSP points at `TOS - 0x40 - s`. On entry,
+    /// The saved SP points at `TOS - 0x40 - s`. On entry,
     /// `wasmtime_continuation_start` pops the four launch-record words, leaving
-    /// RSP at `TOS - 0x20 - s`, immediately below the persistent buffers.
+    /// SP at `TOS - 0x20 - s`, immediately below the persistent buffers.
     /// Subsequent stack frames grow towards lower addresses and may reuse the
     /// consumed launch-record storage.
     pub fn initialize(
@@ -548,10 +548,16 @@ cfg_select! {
         mod x86_64;
         use x86_64::*;
     }
+    target_arch = "aarch64" => {
+        mod aarch64;
+        use aarch64::*;
+    }
     _ => {
         // Note that this should be unreachable: In stack.rs, we currently select
         // the module defined in the current file only if we are on unix AND
-        // x86_64.
+        // x86_64 or aarch64 (the aarch64 module does not provide an
+        // implementation for ASan builds yet and fails to compile there, see
+        // that file).
         compile_error!("the stack switching feature is not supported on this CPU architecture");
     }
 }
