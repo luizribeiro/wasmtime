@@ -18,6 +18,7 @@ use smallvec::{SmallVec, smallvec};
 pub(crate) mod regs;
 pub use self::regs::*;
 pub mod imms;
+mod stack_switch;
 pub use self::imms::*;
 pub mod args;
 pub use self::args::*;
