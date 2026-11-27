@@ -60,8 +60,10 @@ mod stack_creator;
 mod stack_overflow;
 #[cfg(all(
     feature = "stack-switching",
-    target_os = "linux",
-    target_arch = "x86_64"
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", unix),
+    ),
 ))]
 mod stack_switching;
 mod store;

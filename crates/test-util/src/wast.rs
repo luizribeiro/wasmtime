@@ -513,9 +513,12 @@ impl Compiler {
                     return true;
                 }
 
-                // Stack-switching is only implemented on x86_64 for unix
-                // platforms right now.
-                if config.stack_switching() && !(cfg!(target_arch = "x86_64") && cfg!(unix)) {
+                // Stack-switching is only implemented on x86_64 and aarch64
+                // for unix platforms right now.
+                if config.stack_switching()
+                    && !((cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"))
+                        && cfg!(unix))
+                {
                     return true;
                 }
 
