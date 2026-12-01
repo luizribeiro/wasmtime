@@ -1,14 +1,16 @@
 use crate::{Error, RequestOptions};
 use bytes::Bytes;
-use core::future::poll_fn;
-use core::pin::{Pin, pin};
+use core::pin::Pin;
 use core::task::{Poll, ready};
 use http::uri::Scheme;
 use http::{Request, Response};
 use http_body::Body;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
 trait TokioStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
     fn boxed(self) -> Box<dyn TokioStream>
@@ -110,6 +112,12 @@ pub async fn default_send_request(
         .build()
         .expect("comes from valid request");
 
+    let (conn_result_tx, conn_result_rx) = oneshot::channel();
+    let conn = Arc::new(wasmtime_wasi::runtime::spawn(async move {
+        _ = conn_result_tx.send(conn.await);
+    }));
+
+    let response_conn = Arc::clone(&conn);
     let send = async move {
         use core::task::Context;
 
@@ -118,6 +126,7 @@ pub async fn default_send_request(
         struct IncomingResponseBody {
             incoming: hyper::body::Incoming,
             timeout: tokio::time::Interval,
+            _conn: Arc<AbortOnDropJoinHandle<()>>,
         }
         impl http_body::Body for IncomingResponseBody {
             type Data = <hyper::body::Incoming as http_body::Body>::Data;
@@ -168,44 +177,21 @@ pub async fn default_send_request(
         };
         let mut timeout = tokio::time::interval(between_bytes_timeout);
         timeout.reset();
-        Ok(res.map(|incoming| IncomingResponseBody { incoming, timeout }))
+        Ok::<_, Error>(res.map(|incoming| IncomingResponseBody {
+            incoming,
+            timeout,
+            _conn: response_conn,
+        }))
     };
-    let mut send = pin!(send);
-    let mut conn = Some(conn);
-    // Wait for response while driving connection I/O
-    let res = poll_fn(|cx| match send.as_mut().poll(cx) {
-        Poll::Ready(Ok(res)) => Poll::Ready(Ok(res)),
-        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-        Poll::Pending => {
-            // Response is not ready, poll `hyper` connection to drive I/O if it has not completed yet
-            let Some(fut) = conn.as_mut() else {
-                // `hyper` connection already completed
-                return Poll::Pending;
-            };
-            let res = ready!(Pin::new(fut).poll(cx));
-            // `hyper` connection completed, record that to prevent repeated poll
-            conn = None;
-            match res {
-                // `hyper` connection has successfully completed, optimistically poll for response
-                Ok(()) => send.as_mut().poll(cx),
-                // `hyper` connection has failed, return the error
-                Err(err) => Poll::Ready(Err(Error::from(err))),
-            }
-        }
-    })
-    .await?;
+    let res = send.await?;
     Ok((res, async move {
-        let Some(conn) = conn.take() else {
-            // `hyper` connection has already completed
-            return Ok(());
-        };
-        if let Err(err) = conn.await {
-            if err.is_timeout() {
-                return Err(Error::HttpResponseTimeout);
-            }
-            return Err(err.into());
+        let _conn = conn;
+        match conn_result_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) if err.is_timeout() => Err(Error::HttpResponseTimeout),
+            Ok(Err(err)) => Err(err.into()),
+            Err(_) => Err(Error::ConnectionTerminated),
         }
-        Ok(())
     }))
 }
 
