@@ -5,11 +5,9 @@ use core::task::{Poll, ready};
 use http::uri::Scheme;
 use http::{Request, Response};
 use http_body::Body;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
 use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
 trait TokioStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {
@@ -27,10 +25,14 @@ impl<T> TokioStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin 
 /// This implementation is used by the `wasi:http/handler` interface
 /// default implementation.
 ///
-/// The returned [Future] can be used to communicate
-/// a request processing error, if any, to the constructor of the request.
+/// The returned [Future] resolves successfully as soon as it is polled: by the
+/// time it is returned the response has arrived, so the request is considered
+/// transmitted. Errors that happen afterwards, such as while sending the rest
+/// of the request body, are not reported through it. The connection lives only
+/// as long as the response body, so dropping the response also aborts any
+/// request body upload still in progress.
 /// For example, if the request was constructed via `wasi:http/types.request#new`,
-/// a result resolved from it will be forwarded to the guest on the future handle returned.
+/// its result will be forwarded to the guest on the future handle returned.
 ///
 /// This function performs no `Content-Length` validation.
 pub async fn default_send_request(
@@ -112,12 +114,8 @@ pub async fn default_send_request(
         .build()
         .expect("comes from valid request");
 
-    let (conn_result_tx, conn_result_rx) = oneshot::channel();
-    let conn = Arc::new(wasmtime_wasi::runtime::spawn(async move {
-        _ = conn_result_tx.send(conn.await);
-    }));
+    let conn = wasmtime_wasi::runtime::spawn(conn);
 
-    let response_conn = Arc::clone(&conn);
     let send = async move {
         use core::task::Context;
 
@@ -126,7 +124,7 @@ pub async fn default_send_request(
         struct IncomingResponseBody {
             incoming: hyper::body::Incoming,
             timeout: tokio::time::Interval,
-            _conn: Arc<AbortOnDropJoinHandle<()>>,
+            _conn: AbortOnDropJoinHandle<hyper::Result<()>>,
         }
         impl http_body::Body for IncomingResponseBody {
             type Data = <hyper::body::Incoming as http_body::Body>::Data;
@@ -180,19 +178,11 @@ pub async fn default_send_request(
         Ok::<_, Error>(res.map(|incoming| IncomingResponseBody {
             incoming,
             timeout,
-            _conn: response_conn,
+            _conn: conn,
         }))
     };
     let res = send.await?;
-    Ok((res, async move {
-        let _conn = conn;
-        match conn_result_rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) if err.is_timeout() => Err(Error::HttpResponseTimeout),
-            Ok(Err(err)) => Err(err.into()),
-            Err(_) => Err(Error::ConnectionTerminated),
-        }
-    }))
+    Ok((res, core::future::ready(Ok(()))))
 }
 
 /// Resolve the rustls [`ServerName`] used for TLS certificate verification from
