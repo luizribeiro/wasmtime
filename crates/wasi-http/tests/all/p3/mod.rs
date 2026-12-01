@@ -388,6 +388,19 @@ async fn p3_http_outbound_request_transmit_stalled_body() -> wasmtime::Result<()
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn p3_http_outbound_request_transmit_early_response() -> wasmtime::Result<()> {
+    let server = Server::http1_early_response(1)?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run_cli(
+            P3_HTTP_OUTBOUND_REQUEST_TRANSMIT_EARLY_RESPONSE_COMPONENT,
+            &server,
+        ),
+    )
+    .await?
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn p3_http_outbound_request_first_byte_timeout() -> wasmtime::Result<()> {
     let server = Server::http1_delayed(1, std::time::Duration::from_secs(5))?;
     run_cli(

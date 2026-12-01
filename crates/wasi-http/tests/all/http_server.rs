@@ -190,25 +190,9 @@ impl Server {
             let recorded = recorded.clone();
             let respond = respond.clone();
             async move {
-                let mut head = Vec::new();
-                let mut buf = [0; 1024];
-                loop {
-                    // Any body bytes read along with the head are dropped.
-                    if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-                        head.truncate(end + 4);
-                        break;
-                    }
-                    let n = stream.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    head.extend_from_slice(&buf[..n]);
-                }
-                // `Drop for Server` connects without sending anything to
-                // unblock the accept loop; don't record those.
-                if head.is_empty() {
+                let Some(head) = read_request_head(&mut stream).await? else {
                     return Ok(());
-                }
+                };
                 trace!(head = %String::from_utf8_lossy(&head), "raw request");
                 let response = respond(&head);
                 recorded.0.lock().unwrap().push(head);
@@ -220,8 +204,46 @@ impl Server {
         Ok((server, requests))
     }
 
+    /// Test-only: a raw HTTP/1.1 server which responds `200 OK` as soon as
+    /// it has the request head, then reads and discards the request body until
+    /// the client closes the connection.
+    pub fn http1_early_response(conns: usize) -> Result<Self> {
+        debug!("initializing early-response http1 server");
+        Self::new(conns, |mut stream| async move {
+            if read_request_head(&mut stream).await?.is_none() {
+                return Ok(());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await?;
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+            Ok(())
+        })
+    }
+
     pub fn addr(&self) -> String {
         self.addr.to_string()
+    }
+}
+
+/// Reads everything up to and including the blank line ending the request
+/// head; any body bytes read along with it are dropped.
+///
+/// Returns `None` if the client sent nothing, which is how `Drop for Server`
+/// unblocks the accept loop.
+async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Result<Option<Vec<u8>>> {
+    let mut head = Vec::new();
+    let mut buf = [0; 1024];
+    loop {
+        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(end + 4);
+            return Ok(Some(head));
+        }
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Ok((!head.is_empty()).then_some(head));
+        }
+        head.extend_from_slice(&buf[..n]);
     }
 }
 
