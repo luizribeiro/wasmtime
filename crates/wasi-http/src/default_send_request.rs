@@ -5,7 +5,7 @@ use core::task::{Poll, ready};
 use http::uri::Scheme;
 use http::{Request, Response};
 use http_body::Body;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -112,6 +112,10 @@ pub async fn default_send_request(
         .build()
         .expect("comes from valid request");
 
+    let (parts, body) = req.into_parts();
+    let (body, _request_body) = TrackedBody::new(body);
+    let req = Request::from_parts(parts, body);
+
     let (conn_result_tx, conn_result_rx) = oneshot::channel();
     let conn = Arc::new(wasmtime_wasi::runtime::spawn(async move {
         _ = conn_result_tx.send(conn.await);
@@ -195,6 +199,50 @@ pub async fn default_send_request(
     }))
 }
 
+pin_project_lite::pin_project! {
+    /// Request body whose [`Weak`] handle expires once it is dropped.
+    ///
+    /// `BodyExt::map_frame` can't be used for this as it doesn't forward
+    /// `size_hint`, so hyper would send known-length bodies chunked.
+    struct TrackedBody<B> {
+        #[pin]
+        body: B,
+        _alive: Arc<()>,
+    }
+}
+
+impl<B> TrackedBody<B> {
+    fn new(body: B) -> (Self, Weak<()>) {
+        let alive = Arc::new(());
+        let weak = Arc::downgrade(&alive);
+        (
+            Self {
+                body,
+                _alive: alive,
+            },
+            weak,
+        )
+    }
+}
+
+impl<B: Body> Body for TrackedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.project().body.poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// Resolve the rustls [`ServerName`] used for TLS certificate verification from
 /// an outbound request `authority`.
 ///
@@ -253,5 +301,23 @@ mod tls_server_name_tests {
             tls_server_name("[2001:db8::1]:8443").unwrap(),
             ServerName::from("2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap())
         );
+    }
+}
+
+#[cfg(test)]
+mod tracked_body_tests {
+    use super::TrackedBody;
+    use bytes::Bytes;
+    use http_body::Body;
+    use http_body_util::Full;
+
+    #[test]
+    fn preserves_framing_hints() {
+        let (body, request_body) = TrackedBody::new(Full::new(Bytes::from_static(b"hello")));
+        assert_eq!(body.size_hint().exact(), Some(5));
+        assert!(!body.is_end_stream());
+        assert_eq!(request_body.strong_count(), 1);
+        drop(body);
+        assert_eq!(request_body.strong_count(), 0);
     }
 }
