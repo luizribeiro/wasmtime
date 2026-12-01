@@ -1,6 +1,7 @@
 use crate::{Error, RequestOptions};
 use bytes::Bytes;
-use core::pin::Pin;
+use core::future::poll_fn;
+use core::pin::{Pin, pin};
 use core::task::{Poll, ready};
 use http::uri::Scheme;
 use http::{Request, Response};
@@ -31,6 +32,9 @@ impl<T> TokioStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin 
 /// a request processing error, if any, to the constructor of the request.
 /// For example, if the request was constructed via `wasi:http/types.request#new`,
 /// a result resolved from it will be forwarded to the guest on the future handle returned.
+/// It resolves once the request, including its body and trailers, has been
+/// handed to the connection, which keeps being driven for as long as the
+/// response body is alive.
 ///
 /// This function performs no `Content-Length` validation.
 pub async fn default_send_request(
@@ -113,13 +117,23 @@ pub async fn default_send_request(
         .expect("comes from valid request");
 
     let (parts, body) = req.into_parts();
-    let (body, _request_body) = TrackedBody::new(body);
+    let (body, request_body) = TrackedBody::new(body);
     let req = Request::from_parts(parts, body);
-
-    let (conn_result_tx, conn_result_rx) = oneshot::channel();
-    let conn = Arc::new(wasmtime_wasi::runtime::spawn(async move {
-        _ = conn_result_tx.send(conn.await);
-    }));
+    let conn = async move {
+        conn.await.map_err(|err| {
+            if err.is_timeout() {
+                Error::HttpResponseTimeout
+            } else {
+                err.into()
+            }
+        })
+    };
+    let (request_result_tx, request_result_rx) = oneshot::channel();
+    let conn = Arc::new(wasmtime_wasi::runtime::spawn(drive_connection(
+        conn,
+        request_body,
+        request_result_tx,
+    )));
 
     let response_conn = Arc::clone(&conn);
     let send = async move {
@@ -189,13 +203,12 @@ pub async fn default_send_request(
     };
     let res = send.await?;
     Ok((res, async move {
+        // The guest may drop the response while its request body is still
+        // being uploaded.
         let _conn = conn;
-        match conn_result_rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) if err.is_timeout() => Err(Error::HttpResponseTimeout),
-            Ok(Err(err)) => Err(err.into()),
-            Err(_) => Err(Error::ConnectionTerminated),
-        }
+        request_result_rx
+            .await
+            .unwrap_or(Err(Error::ConnectionTerminated))
     }))
 }
 
@@ -240,6 +253,33 @@ impl<B: Body> Body for TrackedBody<B> {
     }
     fn size_hint(&self) -> http_body::SizeHint {
         self.body.size_hint()
+    }
+}
+
+/// Drives `conn` to completion, reporting the result of sending the request
+/// on `request_result_tx` as soon as it is known.
+async fn drive_connection(
+    conn: impl Future<Output = Result<(), Error>>,
+    request_body: Weak<()>,
+    request_result_tx: oneshot::Sender<Result<(), Error>>,
+) {
+    let mut conn = pin!(conn);
+    let mut request_result_tx = Some(request_result_tx);
+    let res = poll_fn(|cx| {
+        let res = conn.as_mut().poll(cx);
+        // hyper drops the request body from within `poll`, once it has taken
+        // its last frame or decided not to send it at all (e.g. a `GET` of
+        // unknown length), and body errors make `poll` return `Ready`.
+        if res.is_pending() && request_body.strong_count() == 0 {
+            if let Some(tx) = request_result_tx.take() {
+                _ = tx.send(Ok(()));
+            }
+        }
+        res
+    })
+    .await;
+    if let Some(tx) = request_result_tx {
+        _ = tx.send(res);
     }
 }
 
@@ -319,5 +359,70 @@ mod tracked_body_tests {
         assert_eq!(request_body.strong_count(), 1);
         drop(body);
         assert_eq!(request_body.strong_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod drive_connection_tests {
+    use super::{TrackedBody, drive_connection};
+    use crate::Error;
+    use bytes::Bytes;
+    use core::future::{Future, pending, poll_fn};
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use http_body_util::Full;
+    use std::sync::Weak;
+    use tokio::sync::oneshot;
+
+    fn tracked_body() -> (TrackedBody<Full<Bytes>>, Weak<()>) {
+        TrackedBody::new(Full::new(Bytes::from_static(b"hello")))
+    }
+
+    /// Polls `drive_connection` once and returns what it reported, if anything.
+    fn poll_request_result(
+        conn: impl Future<Output = Result<(), Error>>,
+        request_body: Weak<()>,
+    ) -> Result<Result<(), Error>, oneshot::error::TryRecvError> {
+        let (tx, mut rx) = oneshot::channel();
+        let driver = pin!(drive_connection(conn, request_body, tx));
+        _ = driver.poll(&mut Context::from_waker(Waker::noop()));
+        rx.try_recv()
+    }
+
+    #[test]
+    fn sent_once_body_is_dropped_by_live_connection() {
+        let (body, request_body) = tracked_body();
+        let mut body = Some(body);
+        let conn = poll_fn(move |_| {
+            body.take();
+            Poll::Pending
+        });
+        assert!(matches!(
+            poll_request_result(conn, request_body),
+            Ok(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn pending_while_body_is_held() {
+        let (_body, request_body) = tracked_body();
+        assert!(matches!(
+            poll_request_result(pending(), request_body),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn connection_error_wins_over_dropped_body() {
+        let (body, request_body) = tracked_body();
+        let mut body = Some(body);
+        let conn = poll_fn(move |_| {
+            body.take();
+            Poll::Ready(Err(Error::ConnectionTerminated))
+        });
+        assert!(matches!(
+            poll_request_result(conn, request_body),
+            Ok(Err(Error::ConnectionTerminated))
+        ));
     }
 }
