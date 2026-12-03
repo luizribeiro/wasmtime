@@ -1,16 +1,18 @@
 //! Implementation of [`FutureAny`] and [`StreamAny`].
 
-use crate::component::concurrent::futures_and_streams::{self, TransmitOrigin};
+use crate::component::concurrent::futures_and_streams::{
+    self, HostPayloadType, TransmitOrigin, ValItems,
+};
 use crate::component::func::{LiftContext, LowerContext, desc};
 use crate::component::matching::InstanceType;
 use crate::component::resources::HostResourceIndex;
 use crate::component::types::{FutureType, StreamType};
 use crate::component::{
-    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamConsumer, StreamReader,
-    Val,
+    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamConsumer, StreamProducer,
+    StreamReader, Val,
 };
 use crate::store::StoreOpaque;
-use crate::{AsContextMut, Result, bail};
+use crate::{AsContextMut, Result, bail, ensure};
 use core::any::TypeId;
 use core::mem::MaybeUninit;
 use wasmtime_environ::component::{
@@ -226,6 +228,44 @@ pub struct StreamAny {
 }
 
 impl StreamAny {
+    /// Create a new stream of type `ty` whose items are written by `producer`
+    /// as [`Val`]s.
+    ///
+    /// This is the dynamically typed counterpart of [`StreamReader::new`].
+    /// Items are not checked against `ty` until they are lowered into a
+    /// guest, which happens one item at a time with the same rules as
+    /// arguments to [`Func::call`](crate::component::Func::call); an item of
+    /// the wrong type then fails that read. Items passed to a host consumer
+    /// with [`StreamAny::pipe`] are moved as they are, without being checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ty` has no payload type (`stream` rather than
+    /// `stream<T>`), if the resource table for this store is full, or if
+    /// [`Config::concurrency_support`] is not enabled.
+    ///
+    /// [`Config::concurrency_support`]: crate::Config::concurrency_support
+    pub fn new<S: AsContextMut>(
+        store: S,
+        ty: StreamType,
+        producer: impl StreamProducer<S::Data, Item = Val>,
+    ) -> Result<Self> {
+        ensure!(
+            ty.ty().is_some(),
+            "payload-less streams have no `Val` items to write"
+        );
+        Ok(StreamAny {
+            idx: futures_and_streams::new_host_stream::<_, _, ValItems>(
+                store,
+                producer,
+                HostPayloadType::Stream(ty.clone()),
+            )?,
+            // The component model type is known exactly, as it is for streams
+            // created by guests.
+            ty: PayloadType::Guest(ty),
+        })
+    }
+
     /// Attempts to convert this [`StreamAny`] to a [`StreamReader<T>`]
     /// with a statically known type.
     ///
@@ -255,13 +295,37 @@ impl StreamAny {
         }
     }
 
+    /// Attempt to consume this stream by converting it into the producer it
+    /// was created with, or another value that producer converts itself into.
+    ///
+    /// This is the dynamically typed counterpart of [`StreamReader::try_into`],
+    /// with the same conditions: it returns `Ok(_)` if and only if the stream
+    /// was created by the host and its producer's [`StreamProducer::try_into`]
+    /// returns `Ok(_)` for `TypeId::of::<V>()`. This identifies a stream
+    /// created by the host, for example with [`StreamAny::new`], when a guest
+    /// returns it, even among other streams of the same type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this stream has already been closed, or if this stream doesn't
+    /// belong to the specified `store`.
+    pub fn try_into<V: 'static>(self, store: impl AsContextMut) -> Result<V, Self> {
+        // `StreamReader::try_into` only consults the producer, never its own
+        // item type, so `Val` stands in for whatever this stream's items are.
+        StreamReader::<Val>::new_(self.idx)
+            .try_into(store)
+            .map_err(|_| self)
+    }
+
     /// Set the consumer that accepts the items delivered to this stream as
     /// [`Val`]s.
     ///
     /// This is the dynamically typed counterpart of [`StreamReader::pipe`].
     /// The consumer reads items with [`Source::read_vals`]. Items written by a
     /// guest are lifted as [`Val`]s of the payload type reported by
-    /// [`StreamAny::ty`].
+    /// [`StreamAny::ty`]. Items written by a host producer of [`Val`]s, see
+    /// [`StreamAny::new`], are moved to the consumer as they are, without
+    /// being checked against that type.
     ///
     /// [`Source::read_vals`]: crate::component::Source::read_vals
     ///
