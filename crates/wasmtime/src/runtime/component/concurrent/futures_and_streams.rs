@@ -329,6 +329,30 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
     Ok(())
 }
 
+fn lift_vals<B: ReadBuffer<Val>>(
+    cx: &mut LiftContext<'_>,
+    ty: Option<InterfaceType>,
+    buffer: &mut B,
+    address: usize,
+    guest_offset: usize,
+    count: usize,
+) -> Result<()> {
+    let Some(ty) = ty else {
+        bail_bug!("payload-less streams should have been refused before reading `Val`s")
+    };
+    let abi = cx.types.canonical_abi(&ty);
+    let size = usize::try_from(abi.size32)?;
+    let address = address + size * guest_offset;
+    let count = count.min(buffer.remaining_capacity());
+    check_guest_write_buffer(cx, address, size, abi.align32, count)?;
+
+    for i in 0..count {
+        let val = Val::load(cx, ty, &cx.memory()[address + size * i..][..size])?;
+        buffer.extend(iter::once(val));
+    }
+    Ok(())
+}
+
 /// Represents the state associated with an error context
 #[derive(Debug, PartialEq, Eq, PartialOrd)]
 pub(super) struct ErrorContextState {
@@ -970,6 +994,8 @@ impl<'a, T> Source<'a, T> {
                 bail_bug!("expected ReadState::HostReady");
             };
 
+            // A partial Val read transfers the successful prefix to the
+            // consumer, including any handles owned by those items.
             guest_offset.inc(old_remaining - buffer.remaining_capacity())?;
             lifted?;
         }
@@ -1003,6 +1029,20 @@ impl<'a, T> Source<'a, T> {
         } else {
             bail_bug!("expected either WriteState::GuestReady or host buffer")
         }
+    }
+}
+
+impl Source<'_, Val> {
+    /// Read items as [`Val`]s up to the buffer's remaining capacity.
+    ///
+    /// # Errors
+    ///
+    /// If an item fails to lift, the preceding items remain in `buffer`.
+    pub fn read_vals<B, S: AsContextMut>(&mut self, store: S, buffer: &mut B) -> Result<()>
+    where
+        B: ReadBuffer<Val>,
+    {
+        self.read_with::<_, _, true>(store, buffer, lift_vals)
     }
 }
 
