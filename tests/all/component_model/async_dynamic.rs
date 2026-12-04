@@ -4,9 +4,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::oneshot;
 use wasmtime::component::{
-    Component, Destination, Func, FutureAny, FutureReader, Instance, Linker, Resource,
-    ResourceType, Source, StreamAny, StreamConsumer, StreamProducer, StreamReader, StreamResult,
-    Type, TypedFunc, Val, VecBuffer, WriteBuffer, types::StreamType,
+    Component, Destination, Func, FutureAny, FutureConsumer, FutureReader, Instance, Linker,
+    Resource, ResourceType, Source, StreamAny, StreamConsumer, StreamProducer, StreamReader,
+    StreamResult, Type, TypedFunc, Val, VecBuffer, WriteBuffer, types::StreamType,
 };
 use wasmtime::{Config, Engine, Result, Store, StoreContextMut};
 
@@ -515,6 +515,20 @@ impl StreamConsumer<()> for Collect<u32> {
         self.taken.reserve(src.remaining(&mut store)?);
         src.read(store, &mut self.taken)?;
         Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
+impl FutureConsumer<()> for Collect {
+    type Item = Val;
+
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: StoreContextMut<()>,
+        src: Source<'_, Val>,
+        _finish: bool,
+    ) -> Poll<Result<()>> {
+        Poll::Ready(self.take(store, src))
     }
 }
 
@@ -1182,6 +1196,107 @@ async fn val_stream_lowering_failure_keeps_moved_resources_moved() -> Result<()>
     // The first item was moved into the guest before the second failed.
     assert!(sent.try_into_resource::<HostThing>(&mut store).is_err());
     assert_eq!(kept.try_into_resource::<HostThing>(&mut store)?.rep(), 8);
+    Ok(())
+}
+
+/// Returns a component whose `new` export creates a future of type `$f`,
+/// defined by `types`, whose `write` export writes the value encoded at
+/// address 100 by `data`, and whose `close` export drops the writable end.
+fn future_writer(types: &str, data: &str) -> String {
+    format!(
+        r#"
+(component
+  {types}
+  {LIBC}
+  (core func $future.new (canon future.new $f))
+  (core func $future.write
+    (canon future.write $f async (memory (core memory $libc "mem"))))
+  (core func $future.drop-writable (canon future.drop-writable $f))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "future.new" (func $future.new (result i64)))
+    (import "" "future.write" (func $future.write (param i32 i32) (result i32)))
+    (import "" "future.drop-writable" (func $future.drop-writable (param i32)))
+
+    (global $w (mut i32) (i32.const 0))
+    {data}
+
+    (func (export "new") (result i32)
+      (local $rw i64)
+      (local.set $rw (call $future.new))
+      (global.set $w (i32.wrap_i64 (i64.shr_u (local.get $rw) (i64.const 32))))
+      (i32.wrap_i64 (local.get $rw)))
+    (func (export "write") (result i32)
+      (call $future.write (global.get $w) (i32.const 100)))
+    (func (export "close")
+      (call $future.drop-writable (global.get $w))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $libc "mem"))
+    (export "future.new" (func $future.new))
+    (export "future.write" (func $future.write))
+    (export "future.drop-writable" (func $future.drop-writable))))))
+  (func (export "new") (result $f) (canon lift (core func $i "new")))
+  (func (export "write") (result u32) (canon lift (core func $i "write")))
+  (func (export "close") (canon lift (core func $i "close")))
+)
+"#
+    )
+}
+
+async fn guest_future(types: &str, data: &str) -> Result<(Store<()>, Instance, FutureAny)> {
+    let (mut store, instance) = instantiate(&future_writer(types, data)).await?;
+    let new = instance.get_typed_func::<(), (FutureAny,)>(&mut store, "new")?;
+    let (future,) = new.call_async(&mut store, ()).await?;
+    Ok((store, instance, future))
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn guest_future_read_as_val() -> Result<()> {
+    let cases = [
+        (
+            "(type $f (future u32))",
+            r#"(data (i32.const 100) "\07\00\00\00")"#,
+            Val::U32(7),
+        ),
+        (
+            "(type $f (future string))",
+            r#"(data (i32.const 100) "\c8\00\00\00\02\00\00\00")
+               (data (i32.const 200) "ab")"#,
+            Val::String("ab".into()),
+        ),
+    ];
+    for (types, data, expected) in cases {
+        let (mut store, instance, future) = guest_future(types, data).await?;
+        assert!(future.ty().unwrap().ty().is_some());
+        let (consumer, done) = Collect::vals();
+        future.pipe(&mut store, consumer)?;
+        let write = instance.get_typed_func::<(), (u32,)>(&mut store, "write")?;
+        assert_eq!(write.call_async(&mut store, ()).await?, (0,)); // COMPLETED
+        instance
+            .get_typed_func::<(), ()>(&mut store, "close")?
+            .call_async(&mut store, ())
+            .await?;
+        assert_eq!(
+            store.run_concurrent(async |_| done.await).await??,
+            [expected],
+            "{types}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn payload_less_guest_future_refuses_val() -> Result<()> {
+    let (mut store, _, mut future) = guest_future("(type $f (future))", "").await?;
+    assert!(future.ty().unwrap().ty().is_none());
+    let err = future
+        .clone()
+        .pipe(&mut store, Collect::vals().0)
+        .unwrap_err();
+    assert!(err.to_string().contains("payload-less"), "{err:?}");
+    future.close(&mut store)?;
     Ok(())
 }
 
