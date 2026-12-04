@@ -1,7 +1,7 @@
 //! Implementation of [`FutureAny`] and [`StreamAny`].
 
 use crate::component::concurrent::futures_and_streams::{
-    self, HostPayloadType, TransmitOrigin, ValItems,
+    self, HostPayloadType, TransmitKind, TransmitOrigin, ValItems,
 };
 use crate::component::func::{LiftContext, LowerContext, desc};
 use crate::component::matching::InstanceType;
@@ -244,8 +244,9 @@ impl StreamAny {
             "payload-less streams have no `Val` items to write"
         );
         Ok(StreamAny {
-            idx: futures_and_streams::new_host_stream::<_, _, ValItems>(
+            idx: futures_and_streams::new_host_transmit::<_, _, ValItems>(
                 store,
+                TransmitKind::Stream,
                 producer,
                 HostPayloadType::Stream(ty.clone()),
             )?,
