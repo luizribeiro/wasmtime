@@ -1,10 +1,12 @@
+use std::any::{Any, TypeId};
 use std::mem;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::oneshot;
 use wasmtime::component::{
-    Component, Func, FutureAny, FutureReader, Instance, Linker, Resource, ResourceType, Source,
-    StreamAny, StreamConsumer, StreamReader, StreamResult, Type, TypedFunc, Val, types::StreamType,
+    Component, Destination, Func, FutureAny, FutureReader, Instance, Linker, Resource,
+    ResourceType, Source, StreamAny, StreamConsumer, StreamProducer, StreamReader, StreamResult,
+    Type, TypedFunc, Val, VecBuffer, WriteBuffer, types::StreamType,
 };
 use wasmtime::{Config, Engine, Result, Store, StoreContextMut};
 
@@ -1185,5 +1187,120 @@ async fn val_stream_lowering_failure_keeps_moved_resources_moved() -> Result<()>
     // The first item was moved into the guest before the second failed.
     assert!(sent.try_into_resource::<HostThing>(&mut store).is_err());
     assert_eq!(kept.try_into_resource::<HostThing>(&mut store)?.rep(), 8);
+    Ok(())
+}
+
+/// A producer which can be recovered when it has no undelivered buffer.
+struct Tagged<T = Val>(u32, Vec<T>);
+
+impl<T: Unpin + Send + Sync + 'static> StreamProducer<()> for Tagged<T> {
+    type Item = T;
+    type Buffer = VecBuffer<T>;
+
+    fn poll_produce<'a>(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _store: StoreContextMut<'a, ()>,
+        mut dst: Destination<'a, T, Self::Buffer>,
+        _finish: bool,
+    ) -> Poll<Result<StreamResult>> {
+        dst.set_buffer(mem::take(&mut self.get_mut().1).into());
+        Poll::Ready(Ok(StreamResult::Dropped))
+    }
+
+    fn try_into(
+        me: Pin<Box<Self>>,
+        buffer: Self::Buffer,
+        ty: TypeId,
+    ) -> Result<Box<dyn Any>, (Pin<Box<Self>>, Self::Buffer)> {
+        if ty == TypeId::of::<Self>() && buffer.remaining().is_empty() {
+            let me: Box<Self> = Pin::into_inner(me);
+            Ok(me)
+        } else {
+            Err((me, buffer))
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_streams_returned_by_guest_recover_their_producers() -> Result<()> {
+    let (mut store, instance) = instantiate_echo().await?;
+    let echo = instance.get_func(&mut store, "echo-s").unwrap();
+    let Type::Stream(ty) = echo.ty(&store).params().next().unwrap().1 else {
+        unreachable!()
+    };
+    let echo = echo.typed::<(StreamAny,), (StreamAny,)>(&store)?;
+    let a = StreamAny::new(&mut store, ty.clone(), Tagged(1, Vec::new()))?;
+    let b = StreamAny::new(&mut store, ty, Tagged(2, Vec::new()))?;
+
+    // Streams of the same type come back in a different order, as new
+    // `StreamAny`s, and are still told apart.
+    let (b,) = echo.call_async(&mut store, (b,)).await?;
+    let (a,) = echo.call_async(&mut store, (a,)).await?;
+
+    let a = match a.try_into_producer::<String>(&mut store) {
+        Ok(_) => panic!("`Tagged` does not convert into `String`"),
+        Err(a) => a,
+    };
+    let mut alias = b.clone();
+    assert_eq!(b.try_into_producer::<Tagged>(&mut store).ok().unwrap().0, 2);
+    assert!(alias.close(&mut store).is_err());
+    assert_eq!(a.try_into_producer::<Tagged>(&mut store).ok().unwrap().0, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn guest_stream_cannot_be_converted_into_a_producer() -> Result<()> {
+    let mut writer = StreamWriter::new("(type $s (stream u32))", "").await?;
+    let mut stream = match writer.stream.try_into_producer::<Tagged>(&mut writer.store) {
+        Ok(_) => panic!("a guest stream has no host producer"),
+        Err(stream) => stream,
+    };
+    stream.close(&mut writer.store)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn stream_any_failed_recovery_preserves_pending_buffer() -> Result<()> {
+    let (mut store, _) = instantiate_echo().await?;
+    let component = Component::new(
+        store.engine(),
+        r#"
+        (component
+            (type $s (stream u32))
+            (core module $libc (memory (export "mem") 1))
+            (core instance $libc (instantiate $libc))
+            (core func $read (canon stream.read $s async (memory (core memory $libc "mem"))))
+            (core module $m
+                (import "" "read" (func $read (param i32 i32 i32) (result i32)))
+                (func (export "read-one") (param i32) (result i32)
+                    (if (i32.ne (call $read (local.get 0) (i32.const 0) (i32.const 1))
+                                (i32.const 16)) (then unreachable))
+                    (local.get 0)))
+            (core instance $i (instantiate $m
+                (with "" (instance (export "read" (func $read))))))
+            (func (export "read-one") (param "s" $s) (result $s)
+                (canon lift (core func $i "read-one"))))
+    "#,
+    )?;
+    let instance = Linker::new(store.engine())
+        .instantiate_async(&mut store, &component)
+        .await?;
+    let read_one = instance.get_typed_func::<(StreamAny,), (StreamAny,)>(&mut store, "read-one")?;
+    let stream = StreamReader::new(&mut store, Tagged(3, vec![11_u32, 22, 33]))?
+        .try_into_stream_any(&mut store)?;
+    let (stream,) = read_one.call_async(&mut store, (stream,)).await?;
+    let stream = match stream.try_into_producer::<Tagged<u32>>(&mut store) {
+        Ok(_) => panic!("the producer must retain its pending items"),
+        Err(stream) => stream,
+    };
+    let (consumer, done) = Collect::<u32>::new();
+    stream
+        .try_into_stream_reader::<u32>()?
+        .pipe(&mut store, consumer)?;
+    assert_eq!(store.run_concurrent(async |_| done.await).await??, [22, 33]);
     Ok(())
 }
