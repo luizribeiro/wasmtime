@@ -1,5 +1,5 @@
 use wasmtime::component::{
-    Component, FutureAny, FutureReader, Linker, StreamAny, StreamReader, Val,
+    Component, FutureAny, FutureReader, Instance, Linker, StreamAny, StreamReader, Val,
 };
 use wasmtime::{Config, Engine, Result, Store};
 
@@ -21,6 +21,7 @@ fn simple_type_conversions() -> Result<()> {
 
     let s = StreamReader::new(&mut store, vec![10_u32])?;
     let s = s.try_into_stream_any(&mut store).unwrap();
+    assert!(s.ty().is_none());
     assert!(s.clone().try_into_stream_reader::<()>().is_err());
     assert!(s.clone().try_into_stream_reader::<u64>().is_err());
     let s = s.try_into_stream_reader::<u32>().unwrap();
@@ -175,6 +176,10 @@ fn simple_type_assertions() -> Result<()> {
     roundtrip(&mut store, s)?;
 
     let (s,) = mk_s_a.call(&mut store, ())?;
+    assert_eq!(
+        s.ty().and_then(|ty| ty.ty()),
+        Some(wasmtime::component::Type::U32)
+    );
     let s = s.try_into_stream_reader::<u32>()?;
     roundtrip(&mut store, s)?;
 
@@ -414,5 +419,45 @@ fn future_and_stream_lowered_at_most_once() -> Result<()> {
         g.close(&mut store)?;
     }
 
+    Ok(())
+}
+
+const ECHO_STRING_STREAM: &str = r#"
+(component
+    (type $s (stream string))
+    (core module $m
+        (func (export "echo") (param i32) (result i32) local.get 0))
+    (core instance $i (instantiate $m))
+    (func (export "echo-s") (param "s" $s) (result $s)
+        (canon lift (core func $i "echo")))
+)
+"#;
+
+async fn instantiate_echo() -> Result<(Store<()>, Instance)> {
+    instantiate(ECHO_STRING_STREAM).await
+}
+
+async fn instantiate(wat: &str) -> Result<(Store<()>, Instance)> {
+    let mut config = Config::new();
+    config.wasm_component_model_async(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::new(&engine, wat)?;
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::new(&engine)
+        .instantiate_async(&mut store, &component)
+        .await?;
+    Ok((store, instance))
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn typed_host_stream_has_component_type_after_guest_round_trip() -> Result<()> {
+    let (mut store, instance) = instantiate_echo().await?;
+    let echo =
+        instance.get_typed_func::<(StreamReader<String>,), (StreamAny,)>(&mut store, "echo-s")?;
+    let reader = StreamReader::new(&mut store, vec!["a".to_string()])?;
+    let (mut stream,) = echo.call_async(&mut store, (reader,)).await?;
+    assert!(stream.ty().is_some());
+    stream.close(&mut store)?;
     Ok(())
 }
