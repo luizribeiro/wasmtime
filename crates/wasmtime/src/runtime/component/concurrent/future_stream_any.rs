@@ -8,8 +8,8 @@ use crate::component::matching::InstanceType;
 use crate::component::resources::HostResourceIndex;
 use crate::component::types::{FutureType, StreamType};
 use crate::component::{
-    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamConsumer, StreamProducer,
-    StreamReader, Val,
+    ComponentInstanceId, ComponentType, FutureConsumer, FutureReader, Lift, Lower, StreamConsumer,
+    StreamProducer, StreamReader, Val,
 };
 use crate::store::StoreOpaque;
 use crate::{AsContextMut, Result, bail, ensure};
@@ -21,20 +21,16 @@ use wasmtime_environ::component::{
 
 /// Represents a type-erased component model `future`.
 ///
-/// This type is similar to [`ResourceAny`](crate::component::ResourceAny)
-/// where it's a static guarantee that it represents a component model
-/// `future`, but it does not contain any information about the underlying type
-/// that is associated with this future. This is intended to be used in
-/// "dynamically typed" situations where embedders may not know ahead of time
-/// the type of a `future` being used by component that is loaded.
+/// Embedders can use this type when they do not know the payload type at
+/// compile time. Use [`FutureAny::ty`] to inspect the component model type
+/// when it is known.
 ///
 /// # Closing futures
 ///
-/// A [`FutureAny`] represents a resource that is owned by a [`Store`]. Proper
-/// disposal of a future requires invoking the [`FutureAny::close`] method to
-/// ensure that this handle does not leak. If [`FutureAny::close`] is not
-/// called then memory will not be leaked once the owning [`Store`] is dropped,
-/// but the resource handle will be leaked until the [`Store`] is dropped.
+/// This handle is owned by a [`Store`]. Close an unused handle with
+/// [`FutureAny::close`]. Otherwise, its resources stay in the store until the
+/// store is dropped. Piping the future or lowering it into a guest transfers
+/// ownership of the handle.
 ///
 /// Note that special care should be taken when handling `FutureAny` in async
 /// functions. In this scenario an async host function can be cancelled
@@ -70,6 +66,53 @@ impl FutureAny {
         self.ty
             .typecheck_host::<T>(FutureType::equivalent_payload_host::<T>)?;
         Ok(FutureReader::new_(self.idx))
+    }
+
+    /// Returns the component model type of this future, if known.
+    ///
+    /// This is `None` for a future created by the host with a statically typed
+    /// producer, such as [`FutureReader::new`], which was then converted with
+    /// [`FutureAny::try_from_future_reader`] without passing through a guest.
+    /// Such futures have only a Rust type, not a component model type.
+    pub fn ty(&self) -> Option<FutureType> {
+        match &self.ty {
+            PayloadType::Guest(ty) => Some(ty.clone()),
+            PayloadType::Host { .. } => None,
+        }
+    }
+
+    /// Set the consumer that accepts the value of this future as a [`Val`].
+    ///
+    /// This is the dynamically typed counterpart of [`FutureReader::pipe`].
+    /// The consumer reads the value with [`Source::read_vals`]. A value written
+    /// by a guest is lifted as a [`Val`] of the payload type reported by
+    /// [`FutureAny::ty`].
+    ///
+    /// [`Source::read_vals`]: crate::component::Source::read_vals
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// * this future has no payload type (`future` rather than `future<T>`),
+    /// * this future was created by the host with a statically typed
+    ///   producer, which must be read with a statically typed consumer,
+    /// * this future has already been closed or otherwise transferred (e.g.
+    ///   lowered into a guest), or does not belong to `store`.
+    ///
+    /// In the first two cases the future is left open, so a clone of this
+    /// [`FutureAny`] can still be used to close it.
+    pub fn pipe<S: AsContextMut>(
+        self,
+        store: S,
+        consumer: impl FutureConsumer<S::Data, Item = Val>,
+    ) -> Result<()> {
+        if let PayloadType::Guest(ty) = &self.ty
+            && ty.ty().is_none()
+        {
+            bail!("payload-less futures have no `Val` value to read");
+        }
+        futures_and_streams::pipe_future(store, self.idx, consumer)
     }
 
     /// Attempts to convert `reader` to a [`FutureAny`], erasing its statically

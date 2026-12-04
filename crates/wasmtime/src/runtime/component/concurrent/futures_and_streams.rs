@@ -1157,6 +1157,8 @@ impl<'a, T> Source<'a, T> {
 impl Source<'_, Val> {
     /// Read items as [`Val`]s up to the buffer's remaining capacity.
     ///
+    /// Use with consumers passed to [`StreamAny::pipe`] or [`FutureAny::pipe`].
+    ///
     /// # Errors
     ///
     /// If an item fails to lift, the preceding items remain in `buffer`.

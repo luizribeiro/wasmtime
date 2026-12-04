@@ -2952,28 +2952,38 @@ async fn retry_cancelled_future_write_to_host() -> Result<()> {
         "#,
     )?;
 
-    let mut store = Store::new(&engine, ());
-    let instance = Linker::new(&engine)
-        .instantiate_async(&mut store, &component)
-        .await?;
-    let new = instance.get_typed_func::<(), (FutureReader<u32>,)>(&mut store, "new")?;
-    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
-    let (reader,) = new.call_async(&mut store, ()).await?;
-    reader.pipe(&mut store, NeverConsume)?;
-    run.call_async(&mut store, ()).await?;
+    for dynamic in [false, true] {
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine)
+            .instantiate_async(&mut store, &component)
+            .await?;
+        if dynamic {
+            let new = instance.get_typed_func::<(), (FutureAny,)>(&mut store, "new")?;
+            let (reader,) = new.call_async(&mut store, ()).await?;
+            reader.pipe(&mut store, NeverConsume::<Val>(std::marker::PhantomData))?;
+        } else {
+            let new = instance.get_typed_func::<(), (FutureReader<u32>,)>(&mut store, "new")?;
+            let (reader,) = new.call_async(&mut store, ()).await?;
+            reader.pipe(&mut store, NeverConsume::<u32>(std::marker::PhantomData))?;
+        }
+        instance
+            .get_typed_func::<(), ()>(&mut store, "run")?
+            .call_async(&mut store, ())
+            .await?;
+    }
     return Ok(());
 
     /// Never takes the value; acknowledges cancellation when asked to finish.
-    struct NeverConsume;
+    struct NeverConsume<T>(std::marker::PhantomData<fn() -> T>);
 
-    impl FutureConsumer<()> for NeverConsume {
-        type Item = u32;
+    impl<T: 'static> FutureConsumer<()> for NeverConsume<T> {
+        type Item = T;
 
         fn poll_consume(
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             _store: StoreContextMut<()>,
-            _source: Source<'_, u32>,
+            _source: Source<'_, T>,
             finish: bool,
         ) -> Poll<Result<()>> {
             if finish {
