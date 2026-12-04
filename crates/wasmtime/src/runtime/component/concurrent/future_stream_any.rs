@@ -207,10 +207,8 @@ unsafe impl Lift for FutureAny {
 ///
 /// # Cloning
 ///
-/// Cloning a [`StreamAny`] does not duplicate the underlying stream: all clones
-/// refer to the same read end, whose ownership can only be transferred once.
-/// After one clone has been lowered into a guest, piped, or closed, attempting
-/// any of those with another clone returns an error.
+/// All clones share the same read end. A successful transfer to a guest,
+/// pipe, close, or producer recovery consumes that read end for every clone.
 ///
 /// [`Store`]: crate::Store
 #[derive(Debug, Clone, PartialEq)]
@@ -281,6 +279,24 @@ impl StreamAny {
             PayloadType::Guest(ty) => Some(ty.clone()),
             PayloadType::Host { .. } => None,
         }
+    }
+
+    /// Recover the host producer or a value it converts itself into.
+    ///
+    /// The producer's [`StreamProducer::try_into`] receives any pending items
+    /// and the requested `TypeId`. A successful recovery consumes the read
+    /// end. A failed attempt returns the stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the read end has already been closed or transferred, or if
+    /// it belongs to another store.
+    pub fn try_into_producer<V: 'static>(self, store: impl AsContextMut) -> Result<V, Self> {
+        // `StreamReader::try_into` only consults the producer, never its own
+        // item type, so `Val` stands in for whatever this stream's items are.
+        StreamReader::<Val>::new_(self.idx)
+            .try_into(store)
+            .map_err(|_| self)
     }
 
     /// Attach a consumer that reads stream items as [`Val`]s using
