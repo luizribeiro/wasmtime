@@ -282,6 +282,25 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
     Ok(())
 }
 
+// Inlining lets typed readers fold their constant item size and alignment.
+#[inline]
+fn check_guest_write_buffer(
+    cx: &LiftContext<'_>,
+    address: usize,
+    size: usize,
+    align: u32,
+    count: usize,
+) -> Result<()> {
+    if address % usize::try_from(align)? != 0 {
+        bail!("write pointer not aligned");
+    }
+    cx.memory()
+        .get(address..)
+        .and_then(|b| b.get(..size * count))
+        .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
+    Ok(())
+}
+
 fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
     lift: &mut LiftContext<'_>,
     ty: Option<InterfaceType>,
@@ -302,13 +321,7 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
             Some(ty) => ty,
             None => bail_bug!("type required for non-unit lift"),
         };
-        if address % usize::try_from(T::ALIGN32)? != 0 {
-            bail!("write pointer not aligned");
-        }
-        lift.memory()
-            .get(address..)
-            .and_then(|b| b.get(..T::SIZE32 * count))
-            .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
+        check_guest_write_buffer(lift, address, T::SIZE32, T::ALIGN32, count)?;
 
         let list = &WasmList::new(address, count, lift, ty)?;
         T::linear_lift_into_from_memory(lift, list, &mut Extender(buffer))?
