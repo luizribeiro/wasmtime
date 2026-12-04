@@ -190,25 +190,19 @@ unsafe impl Lift for FutureAny {
 
 /// Represents a type-erased component model `stream`.
 ///
-/// This type is similar to [`ResourceAny`](crate::component::ResourceAny)
-/// where it's a static guarantee that it represents a component model
-/// `stream`, but it does not contain any information about the underlying type
-/// that is associated with this stream. This is intended to be used in
-/// "dynamically typed" situations where embedders may not know ahead of time
-/// the type of a `stream` being used by component that is loaded.
+/// Use this type when the stream's payload type is unknown at compile time.
+/// [`StreamAny::ty`] returns its component model type when available.
+///
 ///
 /// # Closing streams
 ///
-/// A [`StreamAny`] represents a resource that is owned by a [`Store`]. Proper
-/// disposal of a stream requires invoking the [`StreamAny::close`] method to
-/// ensure that this handle does not leak. If [`StreamAny::close`] is not
-/// called then memory will not be leaked once the owning [`Store`] is dropped,
-/// but the resource handle will be leaked until the [`Store`] is dropped.
+/// The readable end is owned by a [`Store`]. Use [`StreamAny::close`] to
+/// discard it without transferring it. Dropping a handle without closing or
+/// transferring the readable end leaves it in the store until the store is
+/// dropped.
 ///
-/// Note that special care should be taken when handling `StreamAny` in async
-/// functions. In this scenario an async host function can be cancelled
-/// (dropped) at any time and if a `StreamAny` it holds isn't closed then the
-/// stream will be leaked within the store until the store is dropped.
+/// This also applies when cancelling an async host function that holds a
+/// [`StreamAny`].
 ///
 /// # Cloning
 ///
@@ -239,6 +233,17 @@ impl StreamAny {
         self.ty
             .typecheck_host::<T>(StreamType::equivalent_payload_host::<T>)?;
         Ok(StreamReader::new_(self.idx))
+    }
+
+    /// Returns the component model type of this stream, if known.
+    ///
+    /// Streams lifted as `StreamAny` from a guest carry their component type.
+    /// Erasing a reader from a statically typed host producer yields only its Rust type.
+    pub fn ty(&self) -> Option<StreamType> {
+        match &self.ty {
+            PayloadType::Guest(ty) => Some(ty.clone()),
+            PayloadType::Host { .. } => None,
+        }
     }
 
     /// Attempts to convert `reader` to a [`StreamAny`], erasing its statically
