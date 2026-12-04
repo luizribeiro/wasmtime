@@ -893,9 +893,37 @@ impl<'a, T> Source<'a, T> {
     }
 
     /// Accept zero or more items from the writer.
-    pub fn read<B, S: AsContextMut>(&mut self, mut store: S, buffer: &mut B) -> Result<()>
+    pub fn read<B, S: AsContextMut>(&mut self, store: S, buffer: &mut B) -> Result<()>
     where
         T: func::Lift + 'static,
+        B: ReadBuffer<T>,
+    {
+        self.read_with::<_, _, false>(
+            store,
+            buffer,
+            |cx, ty, buffer, address, guest_offset, count| {
+                lift::<T, B>(cx, ty, buffer, address + (T::SIZE32 * guest_offset), count)
+            },
+        )
+    }
+
+    /// Moves items from a host writer into `buffer`, or calls `lift` with the
+    /// remaining items of a guest writer and records how many it took.
+    fn read_with<B, S: AsContextMut, const RECORD_PARTIAL: bool>(
+        &mut self,
+        mut store: S,
+        buffer: &mut B,
+        lift_items: impl FnOnce(
+            &mut LiftContext<'_>,
+            Option<InterfaceType>,
+            &mut B,
+            usize,
+            usize,
+            usize,
+        ) -> Result<()>,
+    ) -> Result<()>
+    where
+        T: 'static,
         B: ReadBuffer<T>,
     {
         if let Some(input) = &mut self.host_buffer {
@@ -924,13 +952,17 @@ impl<'a, T> Source<'a, T> {
             let cx = &mut LiftContext::new(&mut **store.0, options, instance)?;
             let ty = ty.payload(cx.types);
             let old_remaining = buffer.remaining_capacity();
-            lift::<T, B>(
+            let lifted = lift_items(
                 cx,
                 ty.copied(),
                 buffer,
-                address + (T::SIZE32 * guest_offset.as_usize()),
+                address,
+                guest_offset.as_usize(),
                 count.as_usize() - guest_offset.as_usize(),
-            )?;
+            );
+            if !RECORD_PARTIAL && lifted.is_err() {
+                return lifted;
+            }
 
             let transmit = store.0.concurrent_state_mut()?.get_mut(self.id)?;
 
@@ -939,6 +971,7 @@ impl<'a, T> Source<'a, T> {
             };
 
             guest_offset.inc(old_remaining - buffer.remaining_capacity())?;
+            lifted?;
         }
 
         Ok(())
