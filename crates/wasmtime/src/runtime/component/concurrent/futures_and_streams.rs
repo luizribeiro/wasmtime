@@ -265,14 +265,14 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
 
     // Note that validation only happens with operations that have a payload.
     if let Some(ty) = ty.payload(lower.types).copied() {
-        if address % usize::try_from(T::ALIGN32)? != 0 {
-            bail!("read pointer not aligned");
-        }
-        lower
-            .as_slice()
-            .get(address..)
-            .and_then(|b| b.get(..T::SIZE32 * count))
-            .ok_or_else(|| crate::format_err!("read pointer out of bounds of memory"))?;
+        check_guest_buffer(
+            || lower.as_slice(),
+            GuestBuffer::Read,
+            address,
+            T::SIZE32,
+            T::ALIGN32,
+            count,
+        )?;
 
         T::linear_store_list_to_memory(lower, ty, address, &buffer.remaining()[..count])?;
     }
@@ -282,22 +282,34 @@ fn lower<T: func::Lower + Send + 'static, B: WriteBuffer<T>, U: 'static>(
     Ok(())
 }
 
-// Inlining lets typed readers fold their constant item size and alignment.
+enum GuestBuffer {
+    Read,
+    Write,
+}
+
+// Inlining lets typed transfers fold their constant item size and alignment.
 #[inline]
-fn check_guest_write_buffer(
-    cx: &LiftContext<'_>,
+fn check_guest_buffer<'a>(
+    memory: impl FnOnce() -> &'a [u8],
+    pointer: GuestBuffer,
     address: usize,
     size: usize,
     align: u32,
     count: usize,
 ) -> Result<()> {
     if address % usize::try_from(align)? != 0 {
-        bail!("write pointer not aligned");
+        return Err(match pointer {
+            GuestBuffer::Read => format_err!("read pointer not aligned"),
+            GuestBuffer::Write => format_err!("write pointer not aligned"),
+        });
     }
-    cx.memory()
+    memory()
         .get(address..)
         .and_then(|b| b.get(..size * count))
-        .ok_or_else(|| crate::format_err!("write pointer out of bounds of memory"))?;
+        .ok_or_else(|| match pointer {
+            GuestBuffer::Read => format_err!("read pointer out of bounds of memory"),
+            GuestBuffer::Write => format_err!("write pointer out of bounds of memory"),
+        })?;
     Ok(())
 }
 
@@ -370,7 +382,14 @@ fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
             Some(ty) => ty,
             None => bail_bug!("type required for non-unit lift"),
         };
-        check_guest_write_buffer(lift, address, T::SIZE32, T::ALIGN32, count)?;
+        check_guest_buffer(
+            || lift.memory(),
+            GuestBuffer::Write,
+            address,
+            T::SIZE32,
+            T::ALIGN32,
+            count,
+        )?;
 
         let list = &WasmList::new(address, count, lift, ty)?;
         T::linear_lift_into_from_memory(lift, list, &mut Extender(buffer))?
@@ -393,7 +412,14 @@ fn lift_vals<B: ReadBuffer<Val>>(
     let size = usize::try_from(abi.size32)?;
     let address = address + size * guest_offset;
     let count = count.min(buffer.remaining_capacity());
-    check_guest_write_buffer(cx, address, size, abi.align32, count)?;
+    check_guest_buffer(
+        || cx.memory(),
+        GuestBuffer::Write,
+        address,
+        size,
+        abi.align32,
+        count,
+    )?;
 
     for i in 0..count {
         let val = Val::load(cx, ty, &cx.memory()[address + size * i..][..size])?;
