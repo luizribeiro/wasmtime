@@ -1,16 +1,18 @@
 //! Implementation of [`FutureAny`] and [`StreamAny`].
 
-use crate::component::concurrent::futures_and_streams::{self, TransmitOrigin};
+use crate::component::concurrent::futures_and_streams::{
+    self, HostPayloadType, TransmitOrigin, ValItems,
+};
 use crate::component::func::{LiftContext, LowerContext, desc};
 use crate::component::matching::InstanceType;
 use crate::component::resources::HostResourceIndex;
 use crate::component::types::{FutureType, StreamType};
 use crate::component::{
-    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamConsumer, StreamReader,
-    Val,
+    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamConsumer, StreamProducer,
+    StreamReader, Val,
 };
 use crate::store::StoreOpaque;
-use crate::{AsContextMut, Result, bail};
+use crate::{AsContextMut, Result, bail, ensure};
 use core::any::TypeId;
 use core::mem::MaybeUninit;
 use wasmtime_environ::component::{
@@ -194,13 +196,11 @@ unsafe impl Lift for FutureAny {
 /// Use this type when the stream's payload type is unknown at compile time.
 /// [`StreamAny::ty`] returns its component model type when available.
 ///
-///
 /// # Closing streams
 ///
-/// The readable end is owned by a [`Store`]. Use [`StreamAny::close`] to
-/// discard it without transferring it. Dropping a handle without closing or
-/// transferring the readable end leaves it in the store until the store is
-/// dropped.
+/// Call [`StreamAny::close`] to release a read end still owned by the host.
+/// Dropping the last handle without releasing the read end leaves it
+/// allocated until its [`Store`] is dropped.
 ///
 /// This also applies when cancelling an async host function that holds a
 /// [`StreamAny`].
@@ -220,8 +220,44 @@ pub struct StreamAny {
 }
 
 impl StreamAny {
+    /// Create a new stream of type `ty` whose items are written by `producer`
+    /// as [`Val`]s.
+    ///
+    /// Items are checked against `ty` as they are lowered into a guest. A
+    /// mismatch traps the guest. See [`StreamAny::pipe`] for host reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ty` has no payload type (`stream` rather than
+    /// `stream<T>`), if the resource table for this store is full, or if
+    /// [`Config::concurrency_support`] is not enabled.
+    ///
+    /// [`Config::concurrency_support`]: crate::Config::concurrency_support
+    pub fn new<S: AsContextMut>(
+        store: S,
+        ty: StreamType,
+        producer: impl StreamProducer<S::Data, Item = Val>,
+    ) -> Result<Self> {
+        ensure!(
+            ty.ty().is_some(),
+            "payload-less streams have no `Val` items to write"
+        );
+        Ok(StreamAny {
+            idx: futures_and_streams::new_host_stream::<_, _, ValItems>(
+                store,
+                producer,
+                HostPayloadType::Stream(ty.clone()),
+            )?,
+            // The component model type is known exactly, as it is for streams
+            // created by guests.
+            ty: PayloadType::Guest(ty),
+        })
+    }
+
     /// Attempts to convert this [`StreamAny`] to a [`StreamReader<T>`]
     /// with a statically known type.
+    ///
+    /// For direct host reads from a [`Val`] producer, use [`StreamAny::pipe`].
     ///
     /// # Errors
     ///
@@ -248,7 +284,8 @@ impl StreamAny {
     }
 
     /// Attach a consumer that reads stream items as [`Val`]s using
-    /// [`crate::component::Source::read_vals`].
+    /// [`crate::component::Source::read_vals`]. A host producer's [`Val`]
+    /// items are passed through as supplied.
     ///
     /// # Errors
     ///
@@ -257,21 +294,13 @@ impl StreamAny {
     /// still be closed through a clone of the handle.
     pub fn pipe<S: AsContextMut>(
         self,
-        mut store: S,
+        store: S,
         consumer: impl StreamConsumer<S::Data, Item = Val>,
     ) -> Result<()> {
         if let PayloadType::Guest(ty) = &self.ty
             && ty.ty().is_none()
         {
             bail!("payload-less streams have no `Val` items to read");
-        }
-        let store = store.as_context_mut();
-        // A host stream can acquire a component type after a guest round trip.
-        if matches!(
-            store.0.transmit_origin(self.idx)?,
-            TransmitOrigin::Host { .. }
-        ) {
-            bail!("host-produced streams require a statically typed consumer");
         }
         StreamReader::<Val>::new_(self.idx).pipe(store, consumer)
     }
@@ -292,7 +321,10 @@ impl StreamAny {
     {
         let store = store.as_context_mut();
         let ty = match store.0.transmit_origin(reader.idx())? {
-            TransmitOrigin::Host { .. } => PayloadType::new_host::<T>(),
+            TransmitOrigin::Host { typecheck, .. } => match typecheck {
+                HostPayloadType::Stream(ty) => PayloadType::Guest(ty),
+                HostPayloadType::Typed(_) => PayloadType::new_host::<T>(),
+            },
             TransmitOrigin::GuestStream(id, ty) => PayloadType::new_guest_stream(store.0, id, ty),
             TransmitOrigin::GuestFuture(..) => bail!("not a stream"),
         };

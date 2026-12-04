@@ -362,6 +362,53 @@ impl<T: func::Lower + Send + 'static> LowerItems<T> for TypedItems {
     }
 }
 
+/// Lowers `Val` items with [`Val::store`], which checks each one against the
+/// stream's payload type.
+pub(super) struct ValItems;
+
+impl LowerItems<Val> for ValItems {
+    // Whether a `Val` needs `realloc` depends on its runtime type, so assume
+    // it might.
+    const MAY_REQUIRE_REALLOC: bool = true;
+
+    fn lower<U: 'static, B: WriteBuffer<Val>>(
+        mut store: StoreContextMut<U>,
+        instance: Instance,
+        options: OptionsIndex,
+        ty: TransmitIndex,
+        address: usize,
+        guest_offset: usize,
+        count: usize,
+        buffer: &mut B,
+    ) -> Result<()> {
+        let lower = &mut LowerContext::new(store.as_context_mut(), options, instance);
+        let count = buffer.remaining().len().min(count);
+        let Some(&ty) = ty.payload(lower.types) else {
+            bail_bug!("payload-less streams should have been refused before writing `Val`s")
+        };
+        let abi = lower.types.canonical_abi(&ty);
+        let size = usize::try_from(abi.size32)?;
+        let address = address + size * guest_offset;
+        check_guest_buffer(
+            || lower.as_slice(),
+            GuestBuffer::Read,
+            address,
+            size,
+            abi.align32,
+            count,
+        )?;
+
+        // Remove each item from `buffer` once it is stored so that, if storing a
+        // later one fails, those before it (and any handles they own) are not
+        // stored again.
+        for i in 0..count {
+            buffer.remaining()[0].store(lower, ty, address + size * i)?;
+            buffer.skip(1);
+        }
+        Ok(())
+    }
+}
+
 fn lift<T: func::Lift + Send + 'static, B: ReadBuffer<T>>(
     lift: &mut LiftContext<'_>,
     ty: Option<InterfaceType>,
@@ -1478,9 +1525,11 @@ impl<T> FutureReader<T> {
         }
 
         Ok(Self {
-            idx: store
-                .as_context_mut()
-                .new_transmit::<_, TypedItems>(TransmitKind::Future, Producer(producer))?,
+            idx: store.as_context_mut().new_transmit::<_, TypedItems>(
+                TransmitKind::Future,
+                Producer(producer),
+                HostPayloadType::Typed(types::typecheck_payload::<T>),
+            )?,
             producer_type_match_checked: true,
             _phantom: PhantomData,
         })
@@ -1665,7 +1714,9 @@ fn typecheck_lowered_transmit<U>(
     let dst = cx.instance_type();
     let equivalent = match origin {
         TransmitOrigin::Host { typecheck } => {
-            return typecheck(payload, &dst).context("future or stream payload types differ");
+            return typecheck
+                .check(payload, &dst)
+                .context("future or stream payload types differ");
         }
         TransmitOrigin::GuestFuture(id, ty) => {
             let src = InstanceType::new(cx.store.0.component_instance(id));
@@ -1693,9 +1744,10 @@ pub(super) fn lower_future_to_index<U>(
 ) -> Result<u32> {
     match ty {
         InterfaceType::Future(dst) => {
-            // Maintains the invariant on `lower_transmit_to_index`: if this read
-            // end comes from a host `FutureProducer` `P`, then
-            // `P::Item::typecheck` must pass for `ty`'s payload.
+            // Maintains the invariant on `lower_transmit_to_index`: the host
+            // producer's recorded payload type must match `ty`'s payload.
+            // Typed producers check `P::Item`; dynamic producers check their
+            // declared component payload type.
             //
             // If `item_already_typechecked` is true, then we're lowering a
             // `FutureReader<T>`, which means `FutureReader<T>::typecheck` has
@@ -1864,6 +1916,27 @@ pub struct StreamReader<T> {
     _phantom: PhantomData<T>,
 }
 
+/// Creates a stream whose items are written by `producer` and lowered into
+/// guests by `L`.
+pub(super) fn new_host_stream<S, P, L>(
+    mut store: S,
+    producer: P,
+    typecheck: HostPayloadType,
+) -> Result<HostResourceIndex>
+where
+    S: AsContextMut,
+    P: StreamProducer<S::Data>,
+    L: LowerItems<P::Item>,
+{
+    ensure!(
+        store.as_context().0.concurrency_support(),
+        "concurrency support is not enabled",
+    );
+    store
+        .as_context_mut()
+        .new_transmit::<_, L>(TransmitKind::Stream, producer, typecheck)
+}
+
 impl<T> StreamReader<T> {
     /// Create a new stream with the specified producer.
     ///
@@ -1874,20 +1947,18 @@ impl<T> StreamReader<T> {
     ///
     /// [`Config::concurrency_support`]: crate::Config::concurrency_support
     pub fn new<S: AsContextMut>(
-        mut store: S,
+        store: S,
         producer: impl StreamProducer<S::Data, Item = T>,
     ) -> Result<Self>
     where
         T: func::Lower + func::Lift + Send + Sync + 'static,
     {
-        ensure!(
-            store.as_context().0.concurrency_support(),
-            "concurrency support is not enabled",
-        );
         Ok(Self {
-            idx: store
-                .as_context_mut()
-                .new_transmit::<_, TypedItems>(TransmitKind::Stream, producer)?,
+            idx: new_host_stream::<_, _, TypedItems>(
+                store,
+                producer,
+                HostPayloadType::Typed(types::typecheck_payload::<T>),
+            )?,
             producer_type_match_checked: true,
             _phantom: PhantomData,
         })
@@ -2071,9 +2142,10 @@ pub(super) fn lower_stream_to_index<U>(
 ) -> Result<u32> {
     match ty {
         InterfaceType::Stream(dst) => {
-            // Maintains the invariant on `lower_transmit_to_index`: if this read
-            // end comes from a host `StreamProducer` `P`, then
-            // `P::Item::typecheck` must pass for `ty`'s payload.
+            // Maintains the invariant on `lower_transmit_to_index`: the host
+            // producer's recorded payload type must match `ty`'s payload.
+            // Typed producers check `P::Item`; dynamic producers check their
+            // declared component payload type.
             //
             // If `item_already_typechecked` is true, then we're lowering a
             // `StreamReader<T>`, which means `StreamReader<T>::typecheck` has
@@ -2386,11 +2458,32 @@ struct TransmitState {
     pub(super) origin: TransmitOrigin,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
+pub(super) enum HostPayloadType {
+    Typed(fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>),
+    Stream(types::StreamType),
+}
+
+impl HostPayloadType {
+    fn check(&self, payload: Option<&InterfaceType>, dst: &InstanceType<'_>) -> Result<()> {
+        match self {
+            Self::Typed(check) => check(payload, dst),
+            Self::Stream(ty) => {
+                ensure!(
+                    ty.equivalent_payload_guest(dst, payload),
+                    "stream payload types differ"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum TransmitOrigin {
     Host {
         /// Type-checks the producer's items against the guest-supplied payload.
-        typecheck: fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>,
+        typecheck: HostPayloadType,
     },
     GuestFuture(ComponentInstanceId, TypeFutureTableIndex),
     GuestStream(ComponentInstanceId, TypeStreamTableIndex),
@@ -2836,7 +2929,7 @@ impl StoreOpaque {
         let id = self.host_reader_rep(idx)?;
         let state = self.concurrent_state_mut()?;
         let state_id = state.get_mut(id)?.state;
-        Ok(state.get_mut(state_id)?.origin)
+        Ok(state.get_mut(state_id)?.origin.clone())
     }
 
     /// Insert `id` within the store, returning a `HostResourceIndex` suitable
@@ -2872,15 +2965,11 @@ impl<T> StoreContextMut<'_, T> {
         mut self,
         kind: TransmitKind,
         producer: P,
-    ) -> Result<HostResourceIndex>
-    where
-        P::Item: func::Lower,
-    {
+        typecheck: HostPayloadType,
+    ) -> Result<HostResourceIndex> {
         let token = StoreToken::new(self.as_context_mut());
         let state = self.0.concurrent_state_mut()?;
-        let (_, read) = state.new_transmit(TransmitOrigin::Host {
-            typecheck: types::typecheck_payload::<P::Item>,
-        })?;
+        let (_, read) = state.new_transmit(TransmitOrigin::Host { typecheck })?;
         let producer = Arc::new(LockedState::new(ProducerState {
             producer: Box::pin(producer),
             buffer: P::Buffer::default(),
@@ -3082,6 +3171,17 @@ impl<T> StoreContextMut<'_, T> {
         kind: TransmitKind,
         consumer: C,
     ) -> Result<()> {
+        if let TransmitOrigin::Host { typecheck } = self.0.transmit_origin(idx)? {
+            let producer_uses_vals = !matches!(typecheck, HostPayloadType::Typed(_));
+            let consumer_uses_vals = TypeId::of::<C::Item>() == TypeId::of::<Val>();
+            ensure!(
+                producer_uses_vals == consumer_uses_vals,
+                concat!(
+                    "host producer and host consumer must both use `Val` items ",
+                    "or both use statically typed items"
+                )
+            );
+        }
         let token = StoreToken::new(self.as_context_mut());
         let id = self.0.host_reader_take(idx)?;
         let state = self.0.concurrent_state_mut()?;
@@ -4870,8 +4970,8 @@ impl Instance {
     ///
     /// Maintains the invariant on `lower_transmit_to_index`: component
     /// validation requires `src` and `dst` to have equivalent payload types, so
-    /// if `P::Item::typecheck` passed for `src`'s payload, it also passes for
-    /// `dst`'s.
+    /// the host producer's recorded payload type remains compatible with
+    /// `dst`'s payload.
     fn guest_transfer(
         self,
         store: &mut StoreOpaque,
@@ -5038,8 +5138,10 @@ fn lift_index_to_transmit(
 ///
 /// Invariant: if the read end of a stream or future is in a guest's handle
 /// table under type `ty`, and it comes from a host `{Stream,Future}Producer`
-/// `P`, then `P::Item::typecheck` has passed for `ty`'s payload. Apart from
-/// `guest_new`, which only creates guest-written transmits, this is the only
+/// `P`, then its recorded payload type has been checked against `ty`'s payload.
+/// Typed producers use `P::Item::typecheck`; dynamic producers use their declared
+/// component payload type, with individual `Val` items checked when lowered.
+/// Apart from `guest_new`, which only creates guest-written transmits, this is the only
 /// place read ends are inserted into a guest's table, so callers must maintain
 /// this invariant.
 fn lower_transmit_to_index(
