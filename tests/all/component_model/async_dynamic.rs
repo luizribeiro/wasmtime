@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 use wasmtime::component::{
     Component, Destination, Func, FutureAny, FutureConsumer, FutureReader, Instance, Linker,
     Resource, ResourceType, Source, StreamAny, StreamConsumer, StreamProducer, StreamReader,
-    StreamResult, Type, TypedFunc, Val, VecBuffer, WriteBuffer, types::StreamType,
+    StreamResult, Type, TypedFunc, Val, VecBuffer, WriteBuffer,
+    types::{FutureType, StreamType},
 };
 use wasmtime::{Config, Engine, Result, Store, StoreContextMut};
 
@@ -429,13 +430,16 @@ fn future_and_stream_lowered_at_most_once() -> Result<()> {
     Ok(())
 }
 
-const ECHO_STRING_STREAM: &str = r#"
+const ECHO_STRING_HANDLES: &str = r#"
 (component
     (type $s (stream string))
+    (type $f (future string))
     (core module $m
         (func (export "echo") (param i32) (result i32) local.get 0))
     (core instance $i (instantiate $m))
     (func (export "echo-s") (param "s" $s) (result $s)
+        (canon lift (core func $i "echo")))
+    (func (export "echo-f") (param "f" $f) (result $f)
         (canon lift (core func $i "echo")))
 )
 "#;
@@ -508,13 +512,19 @@ impl StreamConsumer<()> for Collect<u32> {
     fn poll_consume(
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
-        mut store: StoreContextMut<()>,
-        mut src: Source<'_, u32>,
+        store: StoreContextMut<()>,
+        src: Source<'_, u32>,
         _finish: bool,
     ) -> Poll<Result<StreamResult>> {
-        self.taken.reserve(src.remaining(&mut store)?);
-        src.read(store, &mut self.taken)?;
+        self.take(store, src)?;
         Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
+impl Collect<u32> {
+    fn take(&mut self, mut store: StoreContextMut<()>, mut src: Source<'_, u32>) -> Result<()> {
+        self.taken.reserve(src.remaining(&mut store)?);
+        src.read(store, &mut self.taken)
     }
 }
 
@@ -532,8 +542,22 @@ impl FutureConsumer<()> for Collect {
     }
 }
 
+impl FutureConsumer<()> for Collect<u32> {
+    type Item = u32;
+
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: StoreContextMut<()>,
+        src: Source<'_, u32>,
+        _finish: bool,
+    ) -> Poll<Result<()>> {
+        Poll::Ready(self.take(store, src))
+    }
+}
+
 async fn instantiate_echo() -> Result<(Store<()>, Instance)> {
-    instantiate(ECHO_STRING_STREAM).await
+    instantiate(ECHO_STRING_HANDLES).await
 }
 
 async fn instantiate(wat: &str) -> Result<(Store<()>, Instance)> {
@@ -1199,9 +1223,210 @@ async fn val_stream_lowering_failure_keeps_moved_resources_moved() -> Result<()>
     Ok(())
 }
 
+async fn read_future_type(types: &str) -> Result<(Store<()>, FutureType)> {
+    let (mut store, instance) = instantiate(&future_writer(types, "")).await?;
+    let new = instance.get_func(&mut store, "new").unwrap();
+    let Type::Future(ty) = new.ty(&store).results().next().unwrap() else {
+        unreachable!()
+    };
+    Ok((store, ty))
+}
+
+async fn forward_future_val(
+    store: &mut Store<()>,
+    instance: Instance,
+    output: FutureAny,
+    value: Val,
+) -> Result<Vec<Val>> {
+    let producer = async { wasmtime::error::Ok(value) };
+    let input = FutureAny::new(&mut *store, output.ty().unwrap(), producer)?;
+    let (consumer, done) = Collect::vals();
+    output.pipe(&mut *store, consumer)?;
+    let forward = instance.get_typed_func::<(FutureAny,), ()>(&mut *store, "forward")?;
+    forward.call_async(&mut *store, (input,)).await?;
+    Ok(store.run_concurrent(async |_| done.await).await??)
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_round_trips_through_guest() -> Result<()> {
+    let cases = [
+        ("(type $f (future u32))", Val::U32(7)),
+        (
+            "(type $f (future string))",
+            Val::String("long enough to need realloc".into()),
+        ),
+        (
+            r#"(type $r (record (field "a" u32) (field "b" string)))
+               (export $r' "r" (type $r))
+               (type $f (future $r'))"#,
+            record(&[("a", Val::U32(1)), ("b", Val::String("x".into()))]),
+        ),
+        (
+            "(type $f (future (list u16)))",
+            Val::List(vec![Val::U16(1), Val::U16(2)]),
+        ),
+    ];
+    for (types, value) in cases {
+        let (mut store, instance, output) = guest_future(types, "").await?;
+        assert_eq!(
+            forward_future_val(&mut store, instance, output, value.clone()).await?,
+            [value],
+            "{types}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_moves_resource_through_guest() -> Result<()> {
+    let (mut store, instance, output) = guest_future(
+        r#"(import "r" (type $r (sub resource)))
+           (type $f (future (own $r)))"#,
+        "",
+    )
+    .await?;
+    let r = Resource::<HostThing>::new_own(7).try_into_resource_any(&mut store)?;
+    let values = forward_future_val(&mut store, instance, output, Val::Resource(r)).await?;
+    let [Val::Resource(r)] = values[..] else {
+        panic!("expected one resource, found {values:?}")
+    };
+    assert_eq!(r.try_into_resource::<HostThing>(&mut store)?.rep(), 7);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_value_is_typechecked_when_lowered() -> Result<()> {
+    let (mut store, instance, output) = guest_future("(type $f (future u32))", "").await?;
+    let value = Val::String("not a u32".into());
+    let err = forward_future_val(&mut store, instance, output, value)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("type mismatch: expected u32, found string"),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_declared_payload_must_match_guest() -> Result<()> {
+    let (_, ty) = read_future_type("(type $f (future u32))").await?;
+    let (mut store, instance) = instantiate_echo().await?;
+    let echo = instance.get_typed_func::<(FutureAny,), (FutureAny,)>(&mut store, "echo-f")?;
+    let mut future = FutureAny::new(&mut store, ty, async { wasmtime::error::Ok(Val::U32(1)) })?;
+    let err = echo
+        .call_async(&mut store, (future.clone(),))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("future payload types differ"),
+        "{err:?}"
+    );
+    future.close(&mut store)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_declared_resource_type_must_match_guest() -> Result<()> {
+    let (mut store, a, b) = nominal_resource_echoes("future").await?;
+    let Type::Future(ty) = a.ty(&store).params().next().unwrap().1 else {
+        unreachable!()
+    };
+    let a = a.typed::<(FutureAny,), (FutureAny,)>(&store)?;
+    let b = b.typed::<(FutureAny,), (FutureAny,)>(&store)?;
+    let future = FutureAny::new(&mut store, ty, std::future::pending::<Result<Val>>())?;
+    let (mut future,) = a.call_async(&mut store, (future,)).await?;
+    let err = b
+        .call_async(&mut store, (future.clone(),))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("future payload types differ"),
+        "{err:?}"
+    );
+    future.close(&mut store)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_read_host_to_host() -> Result<()> {
+    let (mut store, ty) = read_future_type("(type $f (future string))").await?;
+    let value = Val::U32(7);
+    let future = FutureAny::new(&mut store, ty.clone(), {
+        let value = value.clone();
+        async { wasmtime::error::Ok(value) }
+    })?;
+    let reader = future.try_into_future_reader::<String>()?;
+    let future = reader.try_into_future_any(&mut store)?;
+    assert_eq!(future.ty(), Some(ty));
+    let (consumer, done) = Collect::vals();
+    future.pipe(&mut store, consumer)?;
+    assert_eq!(store.run_concurrent(async |_| done.await).await??, [value]);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn val_future_and_typed_end_refuse_each_other() -> Result<()> {
+    let (mut store, ty) = read_future_type("(type $f (future u32))").await?;
+
+    let mut future = FutureAny::new(&mut store, ty, async { wasmtime::error::Ok(Val::U32(1)) })?;
+    let reader = future.clone().try_into_future_reader::<u32>()?;
+    let err = reader
+        .pipe(&mut store, Collect::<u32>::new().0)
+        .unwrap_err();
+    assert!(err.to_string().contains("both use `Val` items"), "{err:?}");
+    future.close(&mut store)?;
+
+    let mut future = FutureReader::new(&mut store, async { wasmtime::error::Ok(1_u32) })?
+        .try_into_future_any(&mut store)?;
+    assert!(future.ty().is_none());
+    let err = future
+        .clone()
+        .pipe(&mut store, Collect::vals().0)
+        .unwrap_err();
+    assert!(err.to_string().contains("both use `Val` items"), "{err:?}");
+    future.close(&mut store)?;
+
+    // Still refused after passing through a guest, which gives it a
+    // component model type.
+    let (mut store, instance) = instantiate_echo().await?;
+    let echo =
+        instance.get_typed_func::<(FutureReader<String>,), (FutureAny,)>(&mut store, "echo-f")?;
+    let reader = FutureReader::new(&mut store, async { wasmtime::error::Ok("a".to_string()) })?;
+    let (mut future,) = echo.call_async(&mut store, (reader,)).await?;
+    assert!(future.ty().is_some());
+    let err = future
+        .clone()
+        .pipe(&mut store, Collect::vals().0)
+        .unwrap_err();
+    assert!(err.to_string().contains("both use `Val` items"), "{err:?}");
+    future.close(&mut store)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn payload_less_val_future_refused() -> Result<()> {
+    let (mut store, ty) = read_future_type("(type $f (future))").await?;
+    let err = FutureAny::new(&mut store, ty, async {
+        wasmtime::error::Ok(Val::Bool(true))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("payload-less"), "{err:?}");
+    Ok(())
+}
+
 /// Returns a component whose `new` export creates a future of type `$f`,
 /// defined by `types`, whose `write` export writes the value encoded at
-/// address 100 by `data`, and whose `close` export drops the writable end.
+/// address 100 by `data`. Its `forward` export instead takes the value from
+/// another future of type `$f` and writes it to the same output.
 fn future_writer(types: &str, data: &str) -> String {
     format!(
         r#"
@@ -1209,16 +1434,32 @@ fn future_writer(types: &str, data: &str) -> String {
   {types}
   {LIBC}
   (core func $future.new (canon future.new $f))
+  (core func $future.read
+    (canon future.read $f async (memory (core memory $libc "mem"))
+      (realloc (core func $libc "realloc"))))
   (core func $future.write
     (canon future.write $f async (memory (core memory $libc "mem"))))
+  (core func $future.drop-readable (canon future.drop-readable $f))
   (core func $future.drop-writable (canon future.drop-writable $f))
+  (core func $task.return (canon task.return))
+  (core func $waitable-set.new (canon waitable-set.new))
+  (core func $waitable-set.drop (canon waitable-set.drop))
+  (core func $waitable.join (canon waitable.join))
   (core module $m
     (import "" "mem" (memory 1))
     (import "" "future.new" (func $future.new (result i64)))
+    (import "" "future.read" (func $future.read (param i32 i32) (result i32)))
     (import "" "future.write" (func $future.write (param i32 i32) (result i32)))
+    (import "" "future.drop-readable" (func $future.drop-readable (param i32)))
     (import "" "future.drop-writable" (func $future.drop-writable (param i32)))
+    (import "" "task.return" (func $task.return))
+    (import "" "waitable-set.new" (func $waitable-set.new (result i32)))
+    (import "" "waitable-set.drop" (func $waitable-set.drop (param i32)))
+    (import "" "waitable.join" (func $waitable.join (param i32 i32)))
 
+    (global $in (mut i32) (i32.const 0))
     (global $w (mut i32) (i32.const 0))
+    (global $ws (mut i32) (i32.const 0))
     {data}
 
     (func (export "new") (result i32)
@@ -1226,18 +1467,53 @@ fn future_writer(types: &str, data: &str) -> String {
       (local.set $rw (call $future.new))
       (global.set $w (i32.wrap_i64 (i64.shr_u (local.get $rw) (i64.const 32))))
       (i32.wrap_i64 (local.get $rw)))
-    (func (export "write") (result i32)
+    (func $write (export "write") (result i32)
       (call $future.write (global.get $w) (i32.const 100)))
-    (func (export "close")
-      (call $future.drop-writable (global.get $w))))
+    (func $close (export "close")
+      (call $future.drop-writable (global.get $w)))
+
+    (func $wait (param $handle i32) (result i32)
+      (call $waitable.join (local.get $handle) (global.get $ws))
+      (i32.or (i32.const 2) (i32.shl (global.get $ws) (i32.const 4))))
+    (func $on-write (param $code i32) (result i32)
+      (if (i32.eq (local.get $code) (i32.const -1)) ;; BLOCKED
+        (then (return (call $wait (global.get $w)))))
+      (if (local.get $code) (then unreachable))
+      (call $close)
+      (call $waitable-set.drop (global.get $ws))
+      (call $task.return)
+      (i32.const 0)) ;; CALLBACK_CODE_EXIT
+    (func $on-read (param $code i32) (result i32)
+      (if (i32.eq (local.get $code) (i32.const -1)) ;; BLOCKED
+        (then (return (call $wait (global.get $in)))))
+      (if (local.get $code) (then unreachable))
+      (call $future.drop-readable (global.get $in))
+      (call $on-write (call $write)))
+    (func (export "forward") (param $input i32) (result i32)
+      (global.set $in (local.get $input))
+      (global.set $ws (call $waitable-set.new))
+      (call $on-read (call $future.read (local.get $input) (i32.const 100))))
+    (func (export "cb") (param $event i32) (param $handle i32) (param $code i32) (result i32)
+      (call $waitable.join (local.get $handle) (i32.const 0))
+      (if (i32.eq (local.get $handle) (global.get $in))
+        (then (return (call $on-read (local.get $code)))))
+      (call $on-write (local.get $code))))
   (core instance $i (instantiate $m (with "" (instance
     (export "mem" (memory $libc "mem"))
     (export "future.new" (func $future.new))
+    (export "future.read" (func $future.read))
     (export "future.write" (func $future.write))
-    (export "future.drop-writable" (func $future.drop-writable))))))
+    (export "future.drop-readable" (func $future.drop-readable))
+    (export "future.drop-writable" (func $future.drop-writable))
+    (export "task.return" (func $task.return))
+    (export "waitable-set.new" (func $waitable-set.new))
+    (export "waitable-set.drop" (func $waitable-set.drop))
+    (export "waitable.join" (func $waitable.join))))))
   (func (export "new") (result $f) (canon lift (core func $i "new")))
   (func (export "write") (result u32) (canon lift (core func $i "write")))
   (func (export "close") (canon lift (core func $i "close")))
+  (func (export "forward") async (param "input" $f)
+    (canon lift (core func $i "forward") async (callback (core func $i "cb"))))
 )
 "#
     )
@@ -1297,6 +1573,23 @@ async fn payload_less_guest_future_refuses_val() -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("payload-less"), "{err:?}");
     future.close(&mut store)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn unresolved_val_future_can_be_closed() -> Result<()> {
+    let (mut store, ty) = read_future_type("(type $f (future u32))").await?;
+    let (producer, mut dropped) = oneshot::channel::<()>();
+    let mut future = FutureAny::new(&mut store, ty, async move {
+        let _producer = producer;
+        std::future::pending::<Result<Val>>().await
+    })?;
+    future.close(&mut store)?;
+    assert!(matches!(
+        dropped.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
     Ok(())
 }
 
