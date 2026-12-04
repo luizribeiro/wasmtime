@@ -528,11 +528,28 @@ async fn instantiate(wat: &str) -> Result<(Store<()>, Instance)> {
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, wat)?;
     let mut store = Store::new(&engine, ());
-    let instance = Linker::new(&engine)
-        .instantiate_async(&mut store, &component)
-        .await?;
+    let mut linker = Linker::new(&engine);
+    linker
+        .root()
+        .resource("r", ResourceType::host::<HostThing>(), |_, _| Ok(()))?;
+    let instance = linker.instantiate_async(&mut store, &component).await?;
     Ok((store, instance))
 }
+
+/// Defines the core instance `$libc`, exporting the memory `mem` and a bump
+/// allocator `realloc`, for the test components below.
+const LIBC: &str = r#"(core module $libc
+    (memory (export "mem") 1)
+    (global $heap (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ret i32)
+      (local.set $ret
+        (i32.and
+          (i32.add (global.get $heap) (i32.sub (local.get 2) (i32.const 1)))
+          (i32.sub (i32.const 0) (local.get 2))))
+      (global.set $heap (i32.add (local.get $ret) (local.get 3)))
+      (local.get $ret)))
+  (core instance $libc (instantiate $libc))"#;
 
 /// Returns a component whose `new` export creates a stream of type `$s`,
 /// defined by `types` (e.g. `(type $s (stream u32))`), whose `write` export
@@ -542,8 +559,7 @@ fn stream_writer(types: &str, data: &str) -> String {
     format!(
         r#"
 (component
-  (core module $libc (memory (export "mem") 1))
-  (core instance $libc (instantiate $libc))
+  {LIBC}
   {types}
   (core func $stream.new (canon stream.new $s))
   (core func $stream.write
@@ -806,18 +822,7 @@ fn stream_forwarder(types: &str) -> String {
         r#"
 (component
   {types}
-  (core module $libc
-    (memory (export "mem") 1)
-    (global $heap (mut i32) (i32.const 4096))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $ret i32)
-      (local.set $ret
-        (i32.and
-          (i32.add (global.get $heap) (i32.sub (local.get 2) (i32.const 1)))
-          (i32.sub (i32.const 0) (local.get 2))))
-      (global.set $heap (i32.add (local.get $ret) (local.get 3)))
-      (local.get $ret)))
-  (core instance $libc (instantiate $libc))
+  {LIBC}
   (core func $stream.new (canon stream.new $s))
   (core func $stream.read
     (canon stream.read $s async (memory (core memory $libc "mem"))
@@ -923,20 +928,10 @@ struct HostThing;
 async fn forwarder(
     types: &str,
 ) -> Result<(Store<()>, StreamType, TypedFunc<(StreamAny,), (StreamAny,)>)> {
-    let mut config = Config::new();
-    config.wasm_component_model_async(true);
-    let engine = Engine::new(&config)?;
-    let component = Component::new(&engine, stream_forwarder(types))?;
-    let mut store = Store::new(&engine, ());
-    let mut linker = Linker::new(&engine);
-    linker
-        .root()
-        .resource("r", ResourceType::host::<HostThing>(), |_, _| Ok(()))?;
-    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let (mut store, instance) = instantiate(&stream_forwarder(types)).await?;
     let func = instance.get_func(&mut store, "forward").unwrap();
-    let Type::Stream(ty) = func.ty(&store).params().next().unwrap().1 else {
-        unreachable!()
-    };
+    let ty = func.ty(&store).params().next().unwrap().1;
+    let Type::Stream(ty) = ty else { unreachable!() };
     let forward = func.typed::<(StreamAny,), (StreamAny,)>(&store)?;
     Ok((store, ty, forward))
 }
