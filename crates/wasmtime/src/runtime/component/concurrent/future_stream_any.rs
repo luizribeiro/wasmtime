@@ -8,8 +8,8 @@ use crate::component::matching::InstanceType;
 use crate::component::resources::HostResourceIndex;
 use crate::component::types::{FutureType, StreamType};
 use crate::component::{
-    ComponentInstanceId, ComponentType, FutureConsumer, FutureReader, Lift, Lower, StreamConsumer,
-    StreamProducer, StreamReader, Val,
+    ComponentInstanceId, ComponentType, FutureConsumer, FutureProducer, FutureReader, Lift, Lower,
+    StreamConsumer, StreamProducer, StreamReader, Val,
 };
 use crate::store::StoreOpaque;
 use crate::{AsContextMut, Result, bail, ensure};
@@ -52,8 +52,48 @@ pub struct FutureAny {
 }
 
 impl FutureAny {
+    /// Create a new future of type `ty` whose value is written by `producer`
+    /// as a [`Val`].
+    ///
+    /// This is the dynamically typed counterpart of [`FutureReader::new`].
+    /// The value is not checked against `ty` until it is lowered into a
+    /// guest, with the same rules as arguments to
+    /// [`Func::call`](crate::component::Func::call); a value of the wrong type
+    /// then fails that read. A value passed to a host consumer with
+    /// [`FutureAny::pipe`] is moved as it is, without being checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ty` has no payload type (`future` rather than
+    /// `future<T>`), if the resource table for this store is full, or if
+    /// [`Config::concurrency_support`] is not enabled.
+    ///
+    /// [`Config::concurrency_support`]: crate::Config::concurrency_support
+    pub fn new<S: AsContextMut>(
+        store: S,
+        ty: FutureType,
+        producer: impl FutureProducer<S::Data, Item = Val>,
+    ) -> Result<Self> {
+        ensure!(
+            ty.ty().is_some(),
+            "payload-less futures have no `Val` value to write"
+        );
+        Ok(FutureAny {
+            idx: futures_and_streams::new_host_future::<_, _, ValItems>(
+                store,
+                producer,
+                HostPayloadType::Future(ty.clone()),
+            )?,
+            ty: PayloadType::Guest(ty),
+        })
+    }
+
     /// Attempts to convert this [`FutureAny`] to a [`FutureReader<T>`]
     /// with a statically known type.
+    ///
+    /// A reader for a future created with [`FutureAny::new`] can still be
+    /// passed to a guest. To consume its value on the host, use
+    /// [`FutureAny::pipe`] with a [`Val`] consumer.
     ///
     /// # Errors
     ///
@@ -86,7 +126,9 @@ impl FutureAny {
     /// This is the dynamically typed counterpart of [`FutureReader::pipe`].
     /// The consumer reads the value with [`Source::read_vals`]. A value written
     /// by a guest is lifted as a [`Val`] of the payload type reported by
-    /// [`FutureAny::ty`].
+    /// [`FutureAny::ty`]. A value written by a host producer of [`Val`]s, see
+    /// [`FutureAny::new`], is moved to the consumer as it is, without being
+    /// checked against that type.
     ///
     /// [`Source::read_vals`]: crate::component::Source::read_vals
     ///
@@ -131,7 +173,11 @@ impl FutureAny {
     {
         let store = store.as_context_mut();
         let ty = match store.0.transmit_origin(reader.idx())? {
-            TransmitOrigin::Host { .. } => PayloadType::new_host::<T>(),
+            TransmitOrigin::Host { typecheck, .. } => match typecheck {
+                HostPayloadType::Future(ty) => PayloadType::Guest(ty),
+                HostPayloadType::Typed(_) => PayloadType::new_host::<T>(),
+                HostPayloadType::Stream(_) => bail!("not a future"),
+            },
             TransmitOrigin::GuestFuture(id, ty) => PayloadType::new_guest_future(store.0, id, ty),
             TransmitOrigin::GuestStream(..) => bail!("not a future"),
         };
@@ -160,8 +206,8 @@ impl FutureAny {
 
     /// Close this `FutureAny`.
     ///
-    /// This will close this future and cause any write that happens later to
-    /// returned `DROPPED`.
+    /// This drops a host producer or causes a guest writer to observe
+    /// `DROPPED`.
     ///
     /// # Errors
     ///
@@ -290,8 +336,6 @@ impl StreamAny {
                 producer,
                 HostPayloadType::Stream(ty.clone()),
             )?,
-            // The component model type is known exactly, as it is for streams
-            // created by guests.
             ty: PayloadType::Guest(ty),
         })
     }
@@ -384,6 +428,7 @@ impl StreamAny {
             TransmitOrigin::Host { typecheck, .. } => match typecheck {
                 HostPayloadType::Stream(ty) => PayloadType::Guest(ty),
                 HostPayloadType::Typed(_) => PayloadType::new_host::<T>(),
+                HostPayloadType::Future(_) => bail!("not a stream"),
             },
             TransmitOrigin::GuestStream(id, ty) => PayloadType::new_guest_stream(store.0, id, ty),
             TransmitOrigin::GuestFuture(..) => bail!("not a stream"),

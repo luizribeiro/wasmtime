@@ -1610,7 +1610,8 @@ impl<T> FutureReader<T> {
     ///
     /// Returns an error if this future has already been closed or otherwise
     /// transferred (e.g. lowered into a guest), or if it does not belong to
-    /// `store`.
+    /// `store`. This also returns an error for a future created with
+    /// [`FutureAny::new`], whose value is produced as a [`Val`].
     pub fn pipe<S: AsContextMut>(
         self,
         store: S,
@@ -2478,6 +2479,7 @@ struct TransmitState {
 pub(super) enum HostPayloadType {
     Typed(fn(Option<&InterfaceType>, &InstanceType<'_>) -> Result<()>),
     Stream(types::StreamType),
+    Future(types::FutureType),
 }
 
 impl HostPayloadType {
@@ -2488,6 +2490,13 @@ impl HostPayloadType {
                 ensure!(
                     ty.equivalent_payload_guest(dst, payload),
                     "stream payload types differ"
+                );
+                Ok(())
+            }
+            Self::Future(ty) => {
+                ensure!(
+                    ty.equivalent_payload_guest(dst, payload),
+                    "future payload types differ"
                 );
                 Ok(())
             }
