@@ -6,7 +6,8 @@ use crate::component::matching::InstanceType;
 use crate::component::resources::HostResourceIndex;
 use crate::component::types::{FutureType, StreamType};
 use crate::component::{
-    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamReader,
+    ComponentInstanceId, ComponentType, FutureReader, Lift, Lower, StreamConsumer, StreamReader,
+    Val,
 };
 use crate::store::StoreOpaque;
 use crate::{AsContextMut, Result, bail};
@@ -244,6 +245,35 @@ impl StreamAny {
             PayloadType::Guest(ty) => Some(ty.clone()),
             PayloadType::Host { .. } => None,
         }
+    }
+
+    /// Attach a consumer that reads stream items as [`Val`]s using
+    /// [`crate::component::Source::read_vals`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream is closed, transferred, or owned by another
+    /// store. A payload-less stream or a typed host stream is rejected and can
+    /// still be closed through a clone of the handle.
+    pub fn pipe<S: AsContextMut>(
+        self,
+        mut store: S,
+        consumer: impl StreamConsumer<S::Data, Item = Val>,
+    ) -> Result<()> {
+        if let PayloadType::Guest(ty) = &self.ty
+            && ty.ty().is_none()
+        {
+            bail!("payload-less streams have no `Val` items to read");
+        }
+        let store = store.as_context_mut();
+        // A host stream can acquire a component type after a guest round trip.
+        if matches!(
+            store.0.transmit_origin(self.idx)?,
+            TransmitOrigin::Host { .. }
+        ) {
+            bail!("host-produced streams require a statically typed consumer");
+        }
+        StreamReader::<Val>::new_(self.idx).pipe(store, consumer)
     }
 
     /// Attempts to convert `reader` to a [`StreamAny`], erasing its statically

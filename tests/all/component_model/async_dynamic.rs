@@ -1,7 +1,12 @@
+use std::mem;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::sync::oneshot;
 use wasmtime::component::{
-    Component, FutureAny, FutureReader, Instance, Linker, StreamAny, StreamReader, Val,
+    Component, FutureAny, FutureReader, Instance, Linker, Source, StreamAny, StreamConsumer,
+    StreamReader, StreamResult, TypedFunc, Val,
 };
-use wasmtime::{Config, Engine, Result, Store};
+use wasmtime::{Config, Engine, Result, Store, StoreContextMut};
 
 #[test]
 fn simple_type_conversions() -> Result<()> {
@@ -433,6 +438,62 @@ const ECHO_STRING_STREAM: &str = r#"
 )
 "#;
 
+struct Collect {
+    taken: Vec<Val>,
+    done: Option<oneshot::Sender<Vec<Val>>>,
+    read_one_first: bool,
+}
+
+impl Collect {
+    fn vals() -> (Self, oneshot::Receiver<Vec<Val>>) {
+        let (tx, rx) = oneshot::channel();
+        let consumer = Collect {
+            taken: Vec::new(),
+            done: Some(tx),
+            read_one_first: false,
+        };
+        (consumer, rx)
+    }
+
+    fn take(&mut self, mut store: StoreContextMut<()>, mut src: Source<'_, Val>) -> Result<()> {
+        let mut remaining = src.remaining(&mut store)?;
+        if self.read_one_first && remaining > 0 {
+            let mut first = None;
+            src.read_vals(&mut store, &mut first)?;
+            self.taken
+                .push(first.expect("the first item fits in an empty Option"));
+            remaining -= 1;
+            assert_eq!(src.remaining(&mut store)?, remaining);
+        }
+        let mut buf = Vec::with_capacity(remaining);
+        let result = src.read_vals(&mut store, &mut buf);
+        assert_eq!(src.remaining(store)?, remaining - buf.len());
+        self.taken.extend(buf);
+        result
+    }
+}
+
+impl Drop for Collect {
+    fn drop(&mut self) {
+        let _ = self.done.take().unwrap().send(mem::take(&mut self.taken));
+    }
+}
+
+impl StreamConsumer<()> for Collect {
+    type Item = Val;
+
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: StoreContextMut<()>,
+        src: Source<'_, Val>,
+        _finish: bool,
+    ) -> Poll<Result<StreamResult>> {
+        self.take(store, src)?;
+        Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
 async fn instantiate_echo() -> Result<(Store<()>, Instance)> {
     instantiate(ECHO_STRING_STREAM).await
 }
@@ -449,15 +510,266 @@ async fn instantiate(wat: &str) -> Result<(Store<()>, Instance)> {
     Ok((store, instance))
 }
 
+/// Returns a component whose `new` export creates a stream of type `$s`,
+/// defined by `types` (e.g. `(type $s (stream u32))`), whose `write` export
+/// writes the first `n` items encoded at address 100 by `data`, and whose
+/// `close` export drops the writable end.
+fn stream_writer(types: &str, data: &str) -> String {
+    format!(
+        r#"
+(component
+  (core module $libc (memory (export "mem") 1))
+  (core instance $libc (instantiate $libc))
+  {types}
+  (core func $stream.new (canon stream.new $s))
+  (core func $stream.write
+    (canon stream.write $s async (memory (core memory $libc "mem"))))
+  (core func $stream.drop-writable (canon stream.drop-writable $s))
+  (core module $m
+    (import "" "mem" (memory 1))
+    (import "" "stream.new" (func $stream.new (result i64)))
+    (import "" "stream.write"
+      (func $stream.write (param i32 i32 i32) (result i32)))
+    (import "" "stream.drop-writable" (func $stream.drop-writable (param i32)))
+
+    (global $w (mut i32) (i32.const 0))
+    {data}
+
+    (func (export "new") (result i32)
+      (local $rw i64)
+      (local.set $rw (call $stream.new))
+      (global.set $w (i32.wrap_i64 (i64.shr_u (local.get $rw) (i64.const 32))))
+      (i32.wrap_i64 (local.get $rw)))
+    (func (export "write") (param $n i32) (result i32)
+      (call $stream.write (global.get $w) (i32.const 100) (local.get $n)))
+    (func (export "close")
+      (call $stream.drop-writable (global.get $w))))
+  (core instance $i (instantiate $m (with "" (instance
+    (export "mem" (memory $libc "mem"))
+    (export "stream.new" (func $stream.new))
+    (export "stream.write" (func $stream.write))
+    (export "stream.drop-writable" (func $stream.drop-writable))))))
+  (func (export "new") (result $s) (canon lift (core func $i "new")))
+  (func (export "write") (param "n" u32) (result u32)
+    (canon lift (core func $i "write")))
+  (func (export "close") (canon lift (core func $i "close")))
+)
+"#
+    )
+}
+
+struct StreamWriter {
+    store: Store<()>,
+    stream: StreamAny,
+    write: TypedFunc<(u32,), (u32,)>,
+    close: TypedFunc<(), ()>,
+}
+
+impl StreamWriter {
+    async fn new(types: &str, data: &str) -> Result<Self> {
+        let (store, instance) = instantiate(&stream_writer(types, data)).await?;
+        Self::from_instance(store, instance).await
+    }
+
+    async fn from_instance(mut store: Store<()>, instance: Instance) -> Result<Self> {
+        let new = instance.get_typed_func::<(), (StreamAny,)>(&mut store, "new")?;
+        let write = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "write")?;
+        let close = instance.get_typed_func::<(), ()>(&mut store, "close")?;
+        let (stream,) = new.call_async(&mut store, ()).await?;
+        Ok(StreamWriter {
+            store,
+            stream,
+            write,
+            close,
+        })
+    }
+
+    /// Pipes the stream into a `Val` consumer, has the guest write `n` items
+    /// and close the stream, and returns the items with their owning store.
+    async fn read_vals(mut self, n: u32) -> Result<(Store<()>, Vec<Val>)> {
+        let (mut consumer, done) = Collect::vals();
+        consumer.read_one_first = true;
+        self.stream.pipe(&mut self.store, consumer)?;
+        let (code,) = self.write.call_async(&mut self.store, (n,)).await?;
+        assert_eq!(code, n << 4); // COMPLETED(n)
+        self.close.call_async(&mut self.store, ()).await?;
+        let vals = self.store.run_concurrent(async |_| done.await).await??;
+        Ok((self.store, vals))
+    }
+}
+
+fn record(fields: &[(&str, Val)]) -> Val {
+    Val::Record(
+        fields
+            .iter()
+            .map(|(name, val)| (name.to_string(), val.clone()))
+            .collect(),
+    )
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn typed_host_stream_has_component_type_after_guest_round_trip() -> Result<()> {
+async fn guest_stream_read_as_vals() -> Result<()> {
+    // Strings and lists below point at "abc" stored at address 200.
+    let abc = r#"(data (i32.const 200) "abc")"#;
+    let cases = [
+        (
+            "(type $s (stream u32))".to_string(),
+            r#"(data (i32.const 100) "\01\00\00\00\02\00\00\00")"#.to_string(),
+            vec![Val::U32(1), Val::U32(2)],
+        ),
+        (
+            "(type $s (stream string))".to_string(),
+            format!(
+                r#"(data (i32.const 100) "\c8\00\00\00\02\00\00\00\ca\00\00\00\01\00\00\00") {abc}"#
+            ),
+            vec![Val::String("ab".into()), Val::String("c".into())],
+        ),
+        (
+            r#"(type $r (record (field "a" u32) (field "b" string)))
+               (export $r' "r" (type $r))
+               (type $s (stream $r'))"#
+                .to_string(),
+            format!(r#"(data (i32.const 100) "\07\00\00\00\c8\00\00\00\03\00\00\00") {abc}"#),
+            vec![record(&[
+                ("a", Val::U32(7)),
+                ("b", Val::String("abc".into())),
+            ])],
+        ),
+        (
+            "(type $s (stream (option u32)))".to_string(),
+            r#"(data (i32.const 100) "\01\00\00\00\05\00\00\00\00\00\00\00\00\00\00\00")"#
+                .to_string(),
+            vec![Val::Option(Some(Box::new(Val::U32(5)))), Val::Option(None)],
+        ),
+        (
+            "(type $s (stream (list u8)))".to_string(),
+            format!(r#"(data (i32.const 100) "\c8\00\00\00\03\00\00\00") {abc}"#),
+            vec![Val::List(vec![Val::U8(b'a'), Val::U8(b'b'), Val::U8(b'c')])],
+        ),
+    ];
+    for (types, data, expected) in cases {
+        let writer = StreamWriter::new(&types, &data).await?;
+        assert!(writer.stream.ty().unwrap().ty().is_some());
+        let n = u32::try_from(expected.len())?;
+        let (_, vals) = writer.read_vals(n).await?;
+        assert_eq!(vals, expected, "{types}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn guest_stream_read_val_with_owned_resource() -> Result<()> {
+    let wat = stream_writer(
+        r#"
+  (core module $dtor
+    (global $dropped (mut i32) (i32.const 0))
+    (func (export "drop") (param i32)
+      (global.set $dropped (local.get 0)))
+    (func (export "dropped") (result i32) (global.get $dropped)))
+  (core instance $dtor (instantiate $dtor))
+  (type $r (resource (rep i32) (dtor (core func $dtor "drop"))))
+  (export $r' "resource" (type $r))
+  (type $item (record (field "resource" (own $r'))))
+  (export $item' "item" (type $item))
+  (type $s (stream $item'))
+  (core func $resource.new (canon resource.new $r'))
+  (core module $seed
+    (import "" "mem" (memory 1))
+    (import "" "resource.new" (func $resource.new (param i32) (result i32)))
+    (func (export "seed") (param $rep i32)
+      (i32.store (i32.const 100) (call $resource.new (local.get $rep)))))
+  (core instance $seed (instantiate $seed (with "" (instance
+    (export "mem" (memory $libc "mem"))
+    (export "resource.new" (func $resource.new))))))
+  (func (export "seed") (param "rep" u32) (canon lift (core func $seed "seed")))
+  (func (export "dropped") (result u32) (canon lift (core func $dtor "dropped")))
+"#,
+        "",
+    );
+    let (mut store, instance) = instantiate(&wat).await?;
+    let seed = instance.get_typed_func::<(u32,), ()>(&mut store, "seed")?;
+    let dropped = instance.get_typed_func::<(), (u32,)>(&mut store, "dropped")?;
+    seed.call_async(&mut store, (42,)).await?;
+    let writer = StreamWriter::from_instance(store, instance).await?;
+    let (mut store, vals) = writer.read_vals(1).await?;
+    let [Val::Record(fields)] = vals.as_slice() else {
+        panic!("expected a record, got {vals:?}");
+    };
+    let [(name, Val::Resource(resource))] = fields.as_slice() else {
+        panic!("expected an owned resource field, got {fields:?}");
+    };
+    assert_eq!(name, "resource");
+    assert_eq!(
+        Some(resource.ty()),
+        instance.get_resource(&mut store, "resource")
+    );
+    resource.resource_drop_async(&mut store).await?;
+    assert_eq!(dropped.call_async(&mut store, ()).await?, (42,));
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn guest_stream_read_vals_stops_at_invalid_item() -> Result<()> {
+    // The second string is not valid UTF-8.
+    let data = r#"(data (i32.const 100) "\c8\00\00\00\01\00\00\00\c9\00\00\00\01\00\00\00")
+                  (data (i32.const 200) "a\ff")"#;
+    let mut writer = StreamWriter::new("(type $s (stream string))", data).await?;
+    let (consumer, done) = Collect::vals();
+    writer.stream.pipe(&mut writer.store, consumer)?;
+    assert!(
+        writer
+            .write
+            .call_async(&mut writer.store, (2,))
+            .await
+            .is_err()
+    );
+    drop(writer.store);
+    assert_eq!(done.await?, [Val::String("a".into())]);
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn payload_less_guest_stream_refuses_vals() -> Result<()> {
+    let mut writer = StreamWriter::new("(type $s (stream))", "").await?;
+    assert!(writer.stream.ty().unwrap().ty().is_none());
+    let (consumer, _done) = Collect::vals();
+    let err = writer
+        .stream
+        .clone()
+        .pipe(&mut writer.store, consumer)
+        .unwrap_err();
+    assert!(err.to_string().contains("payload-less"), "{err:?}");
+    writer.stream.close(&mut writer.store)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn typed_host_stream_refuses_vals() -> Result<()> {
     let (mut store, instance) = instantiate_echo().await?;
+
+    let mut stream =
+        StreamReader::new(&mut store, vec!["a".to_string()])?.try_into_stream_any(&mut store)?;
+    assert!(stream.ty().is_none());
+    let (consumer, _done) = Collect::vals();
+    let err = stream.clone().pipe(&mut store, consumer).unwrap_err();
+    assert!(err.to_string().contains("host-produced"), "{err:?}");
+    stream.close(&mut store)?;
+
+    // Still refused after passing through a guest, which gives it a
+    // component model type.
     let echo =
         instance.get_typed_func::<(StreamReader<String>,), (StreamAny,)>(&mut store, "echo-s")?;
     let reader = StreamReader::new(&mut store, vec!["a".to_string()])?;
     let (mut stream,) = echo.call_async(&mut store, (reader,)).await?;
     assert!(stream.ty().is_some());
+    let (consumer, _done) = Collect::vals();
+    let err = stream.clone().pipe(&mut store, consumer).unwrap_err();
+    assert!(err.to_string().contains("host-produced"), "{err:?}");
     stream.close(&mut store)?;
     Ok(())
 }
